@@ -3,6 +3,8 @@ import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import crypto from 'crypto';
 import githubApp from './github';
+import { ReviewInput } from './types';
+import { reviewPullRequest } from './reviewer/reviewAgent';
 
 const app = express();
 
@@ -156,6 +158,40 @@ app.post(
               console.log('Patch: (not available)');
             }
           }
+
+          // Build ReviewInput & execute AI review
+          const reviewInput: ReviewInput = {
+            owner,
+            repo,
+            pull_number,
+            title,
+            files: changedFiles.map((file) => ({
+              filename: file.filename,
+              status: file.status,
+              additions: file.additions,
+              deletions: file.deletions,
+              changes: file.changes,
+              patch: file.patch,
+            })),
+          };
+
+          const findings = await reviewPullRequest(reviewInput);
+
+          console.log('\n================ CODE SAGE REVIEW ================');
+          console.log(`PR: ${title}`);
+          console.log(`Repository: ${owner}/${repo}`);
+          console.log(`Findings: ${findings.length}\n`);
+
+          for (const finding of findings) {
+            console.log(`Severity: ${finding.severity}`);
+            console.log(`Category: ${finding.category}`);
+            console.log(`File: ${finding.filename}`);
+            console.log(`Line: ${finding.line !== null ? finding.line : 'null'}`);
+            console.log(`Message: ${finding.message}`);
+            console.log(`Suggestion: ${finding.suggestion}`);
+            console.log('--------------------------------------------------');
+          }
+          console.log('====================================================\n');
         }
       } else {
         // Log accessible repositories for non-pull_request events
