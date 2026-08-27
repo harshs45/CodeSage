@@ -113,20 +113,65 @@ app.post(
           installationId
         );
 
-      // Get repositories accessible
-      // to the GitHub App installation
-      const { data } =
-        await octokit.request(
-          'GET /installation/repositories'
-        );
+      if (event === 'pull_request') {
+        const owner = req.body.repository?.owner?.login;
+        const repo = req.body.repository?.name;
+        const pull_number = req.body.pull_request?.number;
+        const title = req.body.pull_request?.title;
 
-      console.log(
-        'Accessible repositories:',
-        data.repositories.map(
-          (repo: any) =>
-            repo.full_name
-        )
-      );
+        if (owner && repo && pull_number) {
+          console.log('PR detected:');
+          console.log(`Owner: ${owner}`);
+          console.log(`Repository: ${repo}`);
+          console.log(`PR Number: ${pull_number}`);
+          console.log(`PR Title: ${title}`);
+
+          // Fetch PR details
+          const { data: prData } = await octokit.rest.pulls.get({
+            owner,
+            repo,
+            pull_number,
+          });
+          console.log(`PR fetched: ${prData.title}`);
+
+          // Fetch changed files with pagination
+          const changedFiles = await octokit.paginate(octokit.rest.pulls.listFiles, {
+            owner,
+            repo,
+            pull_number,
+            per_page: 100,
+          });
+          console.log(`Changed files: ${changedFiles.length}`);
+
+          // Log metadata for each file
+          for (const file of changedFiles) {
+            console.log(`--- File: ${file.filename} ---`);
+            console.log(`Status: ${file.status}`);
+            console.log(`Additions: ${file.additions}`);
+            console.log(`Deletions: ${file.deletions}`);
+            console.log(`Changes: ${file.changes}`);
+            if (file.patch) {
+              console.log(`Patch:\n${file.patch}`);
+            } else {
+              console.log('Patch: (not available)');
+            }
+          }
+        }
+      } else {
+        // Log accessible repositories for non-pull_request events
+        const { data } =
+          await octokit.request(
+            'GET /installation/repositories'
+          );
+
+        console.log(
+          'Accessible repositories:',
+          data.repositories.map(
+            (repo: any) =>
+              repo.full_name
+          )
+        );
+      }
 
       return res.status(200).json({
         received: true,

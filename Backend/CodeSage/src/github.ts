@@ -1,4 +1,5 @@
 import { App } from '@octokit/app';
+import { Octokit } from '@octokit/rest';
 
 const appId = process.env.GITHUB_APP_ID;
 const privateKey = process.env.GITHUB_PRIVATE_KEY;
@@ -21,6 +22,7 @@ const githubApp = new App({
     /\\n/g,
     '\n'
   ),
+  Octokit,
 });
 
 export default githubApp;
