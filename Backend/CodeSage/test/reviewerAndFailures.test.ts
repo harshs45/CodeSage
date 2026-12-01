@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import {
   AuthenticationError,
@@ -443,6 +444,7 @@ test('dist/server.js refuses to start when required Phase 1 env vars are missing
       process.execPath,
       [serverEntry],
       {
+        cwd: os.tmpdir(),
         env: {
           PATH: process.env.PATH ?? '',
           PORT: '0',

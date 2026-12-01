@@ -54,6 +54,11 @@ export function createApp(deps: AppDependencies): CodeSageApp {
   const logger = deps.logger ?? console;
   const app = express();
 
+  // Health endpoint must remain fast and must never call GitHub or Groq.
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json({ status: 'ok' });
+  });
+
   const deliveryCache = new DeliveryDedupeCache({
     ttlMs: deps.config.deliveryCacheTtlMs,
     maxSize: deps.config.deliveryCacheMaxSize,
@@ -64,11 +69,6 @@ export function createApp(deps: AppDependencies): CodeSageApp {
     maxConcurrent: deps.config.maxConcurrentReviews,
     maxQueued: deps.config.maxQueuedReviews,
     logger,
-  });
-
-  // Health endpoint must remain fast and must never call GitHub or Groq.
-  app.get('/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok' });
   });
 
   // Capture exact raw request bytes on the webhook route before any JSON parsing.
