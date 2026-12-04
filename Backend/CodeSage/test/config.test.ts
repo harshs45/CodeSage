@@ -80,3 +80,14 @@ test('loadAppConfig rejects invalid PORT and non-boolean GROQ_USE_JSON_MODE', ()
   assert.throws(() => loadAppConfig({ ...VALID_ENV, PORT: '99999' }), /PORT/);
   assert.throws(() => loadAppConfig({ ...VALID_ENV, GROQ_USE_JSON_MODE: 'maybe' }), /GROQ_USE_JSON_MODE/);
 });
+
+// Harmless webhook-trigger verification test for Phase 2 live PR check
+test('loadAppConfig trims CHECK_RUN_NAME and enforces 100-char max length', () => {
+  const trimmed = loadAppConfig({ ...VALID_ENV, CHECK_RUN_NAME: '  CodeSage Advisory  ' });
+  assert.equal(trimmed.checkRunName, 'CodeSage Advisory');
+
+  assert.throws(
+    () => loadAppConfig({ ...VALID_ENV, CHECK_RUN_NAME: 'x'.repeat(101) }),
+    /CHECK_RUN_NAME/
+  );
+});
