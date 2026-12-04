@@ -93,9 +93,6 @@ export function createApp(deps: AppDependencies): CodeSageApp {
     maxConcurrent: deps.config.maxConcurrentReviews,
     maxQueued: deps.config.maxQueuedReviews,
     logger,
-    onBeforeShutdownCompletion: publisher
-      ? () => publisher.completeOpenRunsOnShutdown('Server received SIGTERM shutdown')
-      : undefined,
   });
 
   // Capture exact raw request bytes on the webhook route before any JSON parsing.
