@@ -24,6 +24,31 @@ test('loadAppConfig parses valid environment and normalizes private key newlines
   assert.equal(config.groqModel, 'test-model-id');
   assert.equal(config.maxFilesPerReview, 30);
   assert.equal(config.maxConcurrentReviews, 2);
+  assert.equal(config.shutdownGraceMs, 20000);
+  assert.equal(config.checkRunEnabled, true);
+  assert.equal(config.checkRunName, 'CodeSage Review');
+  assert.equal(config.maxAnnotationsPerRun, 200);
+  assert.equal(config.checkRunRequestTimeoutMs, 15000);
+  assert.equal(config.checkRunPublishBudgetMs, 45000);
+});
+
+test('loadAppConfig parses Phase 2 Check Run overrides and validates CHECK_RUN_ENABLED', () => {
+  const custom = loadAppConfig({
+    ...VALID_ENV,
+    CHECK_RUN_ENABLED: 'false',
+    CHECK_RUN_NAME: 'Custom Check',
+    MAX_ANNOTATIONS_PER_RUN: '150',
+    SHUTDOWN_GRACE_MS: '15000',
+  });
+  assert.equal(custom.checkRunEnabled, false);
+  assert.equal(custom.checkRunName, 'Custom Check');
+  assert.equal(custom.maxAnnotationsPerRun, 150);
+  assert.equal(custom.shutdownGraceMs, 15000);
+
+  assert.throws(
+    () => loadAppConfig({ ...VALID_ENV, CHECK_RUN_ENABLED: 'invalid' }),
+    /CHECK_RUN_ENABLED/
+  );
 });
 
 test('loadAppConfig defaults PORT to 3000 and does not require GITHUB_CLIENT_ID', () => {

@@ -348,6 +348,7 @@ export async function runPullRequestReview(
     config: ReviewAgentConfig;
     client: GroqCompletionClient;
     hitFileListingCap?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<ReviewResult> {
   const nowFn = options.config.nowFn ?? (() => Date.now());
@@ -355,6 +356,14 @@ export async function runPullRequestReview(
   const randomFn = options.config.randomFn ?? Math.random;
   const maxAttempts = Math.min(3, Math.max(1, options.config.maxAttempts ?? 3));
   const deadlineAt = nowFn() + options.config.reviewDeadlineMs;
+
+  if (options.signal?.aborted) {
+    return {
+      status: 'failed',
+      errorCode: 'TIMEOUT',
+      safeMessage: 'Review aborted before inference due to supersede or shutdown.',
+    };
+  }
 
   let currentTotalCharLimit = options.config.maxTotalCharsPerReview;
   let reducedContextOnce = false;
@@ -384,6 +393,14 @@ export async function runPullRequestReview(
 
   let attempt = 0;
   while (attempt < maxAttempts) {
+    if (options.signal?.aborted) {
+      return {
+        status: 'failed',
+        errorCode: 'TIMEOUT',
+        safeMessage: 'Review aborted due to supersede or shutdown.',
+      };
+    }
+
     attempt++;
     const remainingBudgetMs = deadlineAt - nowFn();
     if (remainingBudgetMs <= 0) {
@@ -396,6 +413,10 @@ export async function runPullRequestReview(
 
     const requestTimeoutMs = Math.min(options.config.requestTimeoutMs, remainingBudgetMs);
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (options.signal) {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
 
     try {
@@ -419,6 +440,7 @@ export async function runPullRequestReview(
       });
 
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onExternalAbort);
 
       const validation = validateModelResponse({
         rawContent: response.content,
@@ -458,6 +480,14 @@ export async function runPullRequestReview(
       };
     } catch (err) {
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (options.signal?.aborted) {
+        return {
+          status: 'failed',
+          errorCode: 'TIMEOUT',
+          safeMessage: 'Review aborted due to supersede or shutdown.',
+        };
+      }
       const classified = classifyGroqError(err);
 
       // Context-length / 413: attempt one deterministic input reduction within defined limits

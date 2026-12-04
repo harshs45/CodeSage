@@ -18,14 +18,23 @@ export interface ParsedPullRequestWebhook {
   installationId: number;
   owner: string;
   repo: string;
+  repoId: number | string;
   pullNumber: number;
   headSha: string;
   title: string;
+  isFork: boolean;
+  headRepoIsNull: boolean;
 }
 
 export type WebhookValidationOutcome =
   | { kind: 'accepted'; data: ParsedPullRequestWebhook }
-  | { kind: 'ignored'; deliveryId: string; event: string; reason: string }
+  | {
+      kind: 'ignored';
+      deliveryId: string;
+      event: string;
+      reason: string;
+      isOwnCheckEvent?: boolean;
+    }
   | { kind: 'invalid'; reason: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -47,10 +56,25 @@ function getPositiveInteger(value: unknown): number | null {
   return value;
 }
 
+function isOwnCheckPayload(
+  event: 'check_run' | 'check_suite',
+  payload: Record<string, unknown>,
+  configuredAppId?: string
+): boolean {
+  if (!configuredAppId) {
+    return false;
+  }
+  const checkEntity = isRecord(payload[event]) ? payload[event] : null;
+  const appObj = checkEntity && isRecord(checkEntity.app) ? checkEntity.app : null;
+  const payloadAppId = appObj ? getPositiveInteger(appObj.id) : null;
+  return payloadAppId !== null && String(payloadAppId) === String(configuredAppId.trim());
+}
+
 export function validateWebhookRequest(
   eventHeader: string | string[] | undefined,
   deliveryHeader: string | string[] | undefined,
-  payload: unknown
+  payload: unknown,
+  configuredAppId?: string
 ): WebhookValidationOutcome {
   const event = typeof eventHeader === 'string' ? eventHeader.trim() : '';
   const deliveryId = typeof deliveryHeader === 'string' ? deliveryHeader.trim() : '';
@@ -63,6 +87,24 @@ export function validateWebhookRequest(
   }
   if (!isRecord(payload)) {
     return { kind: 'invalid', reason: 'Webhook payload must be a JSON object.' };
+  }
+
+  if (event === 'check_run' || event === 'check_suite') {
+    if (isOwnCheckPayload(event, payload, configuredAppId)) {
+      return {
+        kind: 'ignored',
+        deliveryId,
+        event,
+        reason: 'IGNORED own check event',
+        isOwnCheckEvent: true,
+      };
+    }
+    return {
+      kind: 'ignored',
+      deliveryId,
+      event,
+      reason: `Unsupported event "${event}"`,
+    };
   }
 
   if (event !== 'pull_request') {
@@ -139,6 +181,31 @@ export function validateWebhookRequest(
     };
   }
 
+  const repoId = getPositiveInteger(repository.id) ?? `${owner}/${repo}`;
+
+  // Determine fork status safely, including when head.repo is null (deleted fork).
+  let headRepoIsNull = false;
+  let isFork = false;
+  if ('repo' in prHead) {
+    if (prHead.repo === null) {
+      headRepoIsNull = true;
+      isFork = true;
+    } else if (isRecord(prHead.repo)) {
+      const headOwner = isRecord(prHead.repo.owner)
+        ? getNonEmptyString(prHead.repo.owner.login)
+        : null;
+      const headRepoName = getNonEmptyString(prHead.repo.name);
+      const headRepoId = getPositiveInteger(prHead.repo.id);
+      if (
+        (headRepoId !== null && typeof repoId === 'number' && headRepoId !== repoId) ||
+        (headOwner !== null && headOwner !== owner) ||
+        (headRepoName !== null && headRepoName !== repo)
+      ) {
+        isFork = true;
+      }
+    }
+  }
+
   return {
     kind: 'accepted',
     data: {
@@ -148,9 +215,12 @@ export function validateWebhookRequest(
       installationId,
       owner,
       repo,
+      repoId,
       pullNumber,
       headSha,
       title,
+      isFork,
+      headRepoIsNull,
     },
   };
 }

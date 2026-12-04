@@ -1,6 +1,7 @@
 import { sanitizeSingleLine } from '../sanitizer';
 
 export interface ScheduledReviewContext {
+  signal: AbortSignal;
   isSuperseded: () => boolean;
   getLatestSha: () => string | undefined;
 }
@@ -20,29 +21,41 @@ export interface SchedulerLogger {
   error: (message: string) => void;
 }
 
+interface ActiveJobEntry {
+  deliveryId: string;
+  headSha: string;
+  controller: AbortController;
+  promise: Promise<void>;
+}
+
 /**
- * In-process concurrency cap, bounded FIFO wait list, and latest-SHA supersede tracker.
- * Not durable across process restarts/redeploys (Phase 1 only; no BullMQ/Redis).
+ * In-process concurrency cap, bounded FIFO wait list, per-PR serialization,
+ * active supersede abort, and latest-SHA tracking.
+ * Not durable across process restarts/redeploys (no BullMQ/Redis).
  */
 export class InProcessReviewScheduler {
   private readonly maxConcurrent: number;
   private readonly maxQueued: number;
   private readonly logger: SchedulerLogger;
+  private readonly onBeforeShutdownCompletion?: () => Promise<void>;
 
   private activeCount = 0;
   private shuttingDown = false;
   private readonly waitQueue: ReviewJobDescriptor[] = [];
   private readonly latestShaByPr = new Map<string, string>();
-  private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly activeByPr = new Map<string, ActiveJobEntry>();
+  private readonly inFlight = new Map<string, ActiveJobEntry>();
 
   constructor(options: {
     maxConcurrent: number;
     maxQueued: number;
     logger?: SchedulerLogger;
+    onBeforeShutdownCompletion?: () => Promise<void>;
   }) {
     this.maxConcurrent = options.maxConcurrent;
     this.maxQueued = options.maxQueued;
     this.logger = options.logger ?? console;
+    this.onBeforeShutdownCompletion = options.onBeforeShutdownCompletion;
   }
 
   enqueue(job: ReviewJobDescriptor): 'started' | 'queued' | 'overloaded' | 'shutting_down' {
@@ -54,14 +67,25 @@ export class InProcessReviewScheduler {
       return 'shutting_down';
     }
 
-    if (this.activeCount < this.maxConcurrent) {
+    // If an older review for this PR is actively executing with a different SHA, abort it immediately
+    // and serialize the newer SHA behind it in the wait queue so two reviews for one PR never overlap.
+    const runningSamePr = this.activeByPr.get(job.prKey);
+    if (runningSamePr && runningSamePr.headSha !== job.headSha) {
+      this.latestShaByPr.set(job.prKey, job.headSha);
+      this.logger.log(
+        `SUPERSEDED: aborting active review for ${sanitizeSingleLine(job.prKey, 150)} sha=${sanitizeSingleLine(runningSamePr.headSha, 40)} (newer sha=${sanitizeSingleLine(job.headSha, 40)})`
+      );
+      runningSamePr.controller.abort();
+    }
+
+    const canStartImmediately = !runningSamePr && this.activeCount < this.maxConcurrent;
+    if (canStartImmediately) {
       this.latestShaByPr.set(job.prKey, job.headSha);
       this.startJob(job);
       return 'started';
     }
 
-    // If an older unstarted job for the same PR is waiting in the queue, supersede it in-place
-    // so rapid pushes do not waste queue capacity or cause the newest commit to be dropped.
+    // Supersede any older unstarted job for the same PR already waiting in the queue.
     const existingQueuedIdx = this.waitQueue.findIndex((queued) => queued.prKey === job.prKey);
     if (existingQueuedIdx !== -1) {
       const displaced = this.waitQueue[existingQueuedIdx];
@@ -99,7 +123,9 @@ export class InProcessReviewScheduler {
     }
 
     this.activeCount++;
+    const controller = new AbortController();
     const ctx: ScheduledReviewContext = {
+      signal: controller.signal,
       isSuperseded: () => {
         const current = this.latestShaByPr.get(job.prKey);
         return current !== undefined && current !== job.headSha;
@@ -111,38 +137,58 @@ export class InProcessReviewScheduler {
       try {
         await job.run(ctx);
       } catch (err) {
-        const safeMsg = err instanceof Error ? sanitizeSingleLine(err.message, 300) : 'Unknown error';
+        const safeMsg =
+          err instanceof Error ? sanitizeSingleLine(err.message, 300) : 'Unknown error';
         this.logger.error(
           `Unhandled background review error (delivery=${sanitizeSingleLine(job.deliveryId, 80)}): ${safeMsg}`
         );
       } finally {
         this.activeCount--;
         this.inFlight.delete(job.deliveryId);
+        const activeEntry = this.activeByPr.get(job.prKey);
+        if (activeEntry?.deliveryId === job.deliveryId) {
+          this.activeByPr.delete(job.prKey);
+        }
         this.pumpQueue();
       }
     })();
 
-    this.inFlight.set(job.deliveryId, runPromise);
+    const entry: ActiveJobEntry = {
+      deliveryId: job.deliveryId,
+      headSha: job.headSha,
+      controller,
+      promise: runPromise,
+    };
+    this.activeByPr.set(job.prKey, entry);
+    this.inFlight.set(job.deliveryId, entry);
   }
 
   private pumpQueue(): void {
     if (this.shuttingDown) {
       return;
     }
-    while (this.activeCount < this.maxConcurrent && this.waitQueue.length > 0) {
-      const next = this.waitQueue.shift();
-      if (!next) {
-        break;
-      }
-      const latest = this.latestShaByPr.get(next.prKey);
-      if (latest && latest !== next.headSha) {
+
+    let idx = 0;
+    while (this.activeCount < this.maxConcurrent && idx < this.waitQueue.length) {
+      const candidate = this.waitQueue[idx];
+      const latest = this.latestShaByPr.get(candidate.prKey);
+      if (latest && latest !== candidate.headSha) {
+        this.waitQueue.splice(idx, 1);
         this.logger.log(
-          `SUPERSEDED: skipping queued review for ${sanitizeSingleLine(next.prKey, 150)} sha=${sanitizeSingleLine(next.headSha, 40)} (newer sha=${sanitizeSingleLine(latest, 40)}, delivery=${sanitizeSingleLine(next.deliveryId, 80)})`
+          `SUPERSEDED: skipping queued review for ${sanitizeSingleLine(candidate.prKey, 150)} sha=${sanitizeSingleLine(candidate.headSha, 40)} (newer sha=${sanitizeSingleLine(latest, 40)}, delivery=${sanitizeSingleLine(candidate.deliveryId, 80)})`
         );
-        next.onSupersededBeforeStart(latest);
+        candidate.onSupersededBeforeStart(latest);
         continue;
       }
-      this.startJob(next);
+
+      if (this.activeByPr.has(candidate.prKey)) {
+        // Wait for active job on this same PR to finish exiting before starting the queued one.
+        idx++;
+        continue;
+      }
+
+      this.waitQueue.splice(idx, 1);
+      this.startJob(candidate);
     }
   }
 
@@ -170,15 +216,45 @@ export class InProcessReviewScheduler {
       }
     }
 
-    if (this.inFlight.size === 0) {
-      this.logger.log('Shutdown complete: no in-flight reviews.');
-      return;
+    if (this.inFlight.size > 0) {
+      const waitGraceMs = Math.max(10, Math.floor(graceMs * 0.55));
+      const abortWaitMs = Math.max(10, Math.floor(graceMs * 0.2));
+
+      const waitOutcome = await this.waitForInFlight(waitGraceMs);
+      if (waitOutcome === 'timeout' && this.inFlight.size > 0) {
+        this.logger.log(
+          `Shutdown grace elapsed: aborting ${this.inFlight.size} remaining in-flight review(s).`
+        );
+        for (const entry of this.inFlight.values()) {
+          entry.controller.abort();
+        }
+        await this.waitForInFlight(abortWaitMs);
+      }
     }
 
-    const activePromises = Array.from(this.inFlight.values());
+    if (this.onBeforeShutdownCompletion) {
+      await this.onBeforeShutdownCompletion();
+    }
+
+    if (this.inFlight.size > 0) {
+      for (const deliveryId of this.inFlight.keys()) {
+        this.logger.error(
+          `ABANDONED IN-FLIGHT REVIEW on shutdown timeout: delivery=${sanitizeSingleLine(deliveryId, 80)}`
+        );
+      }
+    } else {
+      this.logger.log('Shutdown complete: all in-flight reviews finished.');
+    }
+  }
+
+  private async waitForInFlight(maxWaitMs: number): Promise<'drained' | 'timeout'> {
+    if (this.inFlight.size === 0) {
+      return 'drained';
+    }
+    const activePromises = Array.from(this.inFlight.values()).map((e) => e.promise);
     let timeoutHandle: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<'timeout'>((resolve) => {
-      timeoutHandle = setTimeout(() => resolve('timeout'), graceMs);
+      timeoutHandle = setTimeout(() => resolve('timeout'), maxWaitMs);
     });
 
     const outcome = await Promise.race([
@@ -189,15 +265,6 @@ export class InProcessReviewScheduler {
     if (timeoutHandle) {
       clearTimeout(timeoutHandle);
     }
-
-    if (outcome === 'timeout' && this.inFlight.size > 0) {
-      for (const deliveryId of this.inFlight.keys()) {
-        this.logger.error(
-          `ABANDONED IN-FLIGHT REVIEW on shutdown timeout: delivery=${sanitizeSingleLine(deliveryId, 80)}`
-        );
-      }
-    } else {
-      this.logger.log('Shutdown complete: all in-flight reviews finished.');
-    }
+    return outcome;
   }
 }

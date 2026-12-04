@@ -17,6 +17,11 @@ export interface AppConfig {
   deliveryCacheTtlMs: number;
   deliveryCacheMaxSize: number;
   shutdownGraceMs: number;
+  checkRunEnabled: boolean;
+  checkRunName: string;
+  maxAnnotationsPerRun: number;
+  checkRunRequestTimeoutMs: number;
+  checkRunPublishBudgetMs: number;
 }
 
 function requireNonEmptyEnv(env: NodeJS.ProcessEnv, name: string, missing: string[]): string {
@@ -60,8 +65,25 @@ function parseBooleanEnv(env: NodeJS.ProcessEnv, name: string, defaultValue: boo
   throw new Error(`Invalid configuration for ${name}: expected "true" or "false".`);
 }
 
+function parseNonEmptyOptionalString(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  defaultValue: string,
+  maxLength = 100
+): string {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') {
+    return defaultValue;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > maxLength) {
+    throw new Error(`Invalid configuration for ${name}: max length is ${maxLength} characters.`);
+  }
+  return trimmed;
+}
+
 /**
- * Loads and validates all Phase 1 environment variables without probing external services.
+ * Loads and validates all Phase 1 & Phase 2 environment variables without probing external services.
  * Never includes secret values in thrown errors.
  */
 export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -95,6 +117,11 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxQueuedReviews: parsePositiveInt(env, 'MAX_QUEUED_REVIEWS', 10),
     deliveryCacheTtlMs: parsePositiveInt(env, 'DELIVERY_CACHE_TTL_MS', 3600000),
     deliveryCacheMaxSize: parsePositiveInt(env, 'DELIVERY_CACHE_MAX_SIZE', 1000),
-    shutdownGraceMs: parsePositiveInt(env, 'SHUTDOWN_GRACE_MS', 10000),
+    shutdownGraceMs: parsePositiveInt(env, 'SHUTDOWN_GRACE_MS', 20000),
+    checkRunEnabled: parseBooleanEnv(env, 'CHECK_RUN_ENABLED', true),
+    checkRunName: parseNonEmptyOptionalString(env, 'CHECK_RUN_NAME', 'CodeSage Review', 100),
+    maxAnnotationsPerRun: parsePositiveInt(env, 'MAX_ANNOTATIONS_PER_RUN', 200),
+    checkRunRequestTimeoutMs: parsePositiveInt(env, 'CHECK_RUN_REQUEST_TIMEOUT_MS', 15000),
+    checkRunPublishBudgetMs: parsePositiveInt(env, 'CHECK_RUN_PUBLISH_BUDGET_MS', 45000),
   };
 }
