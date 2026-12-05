@@ -1,5 +1,7 @@
 import { sanitizeSingleLine } from '../sanitizer';
 
+export const MAX_RATE_LIMIT_COOLDOWN_MS = 120000;
+
 interface Waiter {
   resolve: (release: () => void) => void;
   reject: (err: Error) => void;
@@ -112,7 +114,7 @@ export class GlobalModelConcurrencyLimiter {
    * so other concurrent workers pause instead of bursting into an exhausted quota window.
    */
   notifyRateLimit(cooldownMs: number, source?: string): void {
-    const boundedMs = Math.max(0, Math.min(Math.round(cooldownMs), 120000));
+    const boundedMs = Math.max(0, Math.min(Math.round(cooldownMs), MAX_RATE_LIMIT_COOLDOWN_MS));
     if (boundedMs <= 0) {
       return;
     }

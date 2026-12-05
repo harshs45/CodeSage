@@ -1329,3 +1329,252 @@ test('Phase 3 regression: Pre-dispatch abort, in-flight cancellation, 429 error,
   assert.ok(t503.getSummary().estimatedCostUsd < 0.001);
   assert.ok(t503.getAgentRemainingReserve('security') > 1000);
 });
+
+test('Phase 3 regression: Rate-limit reset header selection prefers retry-after/token reset and ignores oversized or invalid headers', async () => {
+  // Multiple headers: retry-after / token-reset take precedence over request-reset
+  assert.equal(
+    parseRateLimitResetMs({
+      'retry-after': '2',
+      'x-ratelimit-reset-tokens': '8s',
+      'x-ratelimit-reset-requests': '10m',
+    }),
+    8000
+  );
+  assert.equal(
+    parseRateLimitResetMs({
+      'retry-after': '12',
+      'x-ratelimit-reset-tokens': '4s',
+      'x-ratelimit-reset-requests': '45s',
+    }),
+    12000
+  );
+
+  // Oversized request-reset without primary headers is ignored; invalid headers ignored; extreme primary values clamped to 120s
+  assert.equal(parseRateLimitResetMs({ 'x-ratelimit-reset-requests': '10m' }), undefined);
+  assert.equal(
+    parseRateLimitResetMs({
+      'retry-after': 'not-a-number',
+      'x-ratelimit-reset-tokens': '-3s',
+      'x-ratelimit-reset-requests': 'invalid',
+    }),
+    undefined
+  );
+  assert.equal(
+    parseRateLimitResetMs({
+      'retry-after': 'invalid',
+      'x-ratelimit-reset-tokens': '4s',
+    }),
+    4000
+  );
+  assert.equal(parseRateLimitResetMs({ 'x-ratelimit-reset-tokens': '10m' }), 120000);
+
+  // Live batch retry with accessibility: 12h request-reset must NOT trigger false 10s deadline abort
+  const a11yAgent = getSpecialistAgents(['accessibility'])[0];
+  let fakeNow = 1000;
+  const slept: number[] = [];
+  const limiter = createGlobalModelLimiter(2, {
+    nowFn: () => fakeNow,
+    sleepFn: async (ms) => {
+      slept.push(ms);
+      fakeNow += ms;
+    },
+  });
+  let attempts = 0;
+
+  const outcome = await executeBatchWithRetry({
+    batch: {
+      files: [
+        {
+          filename: 'src/ui/Modal.tsx',
+          status: 'added',
+          tier: 1,
+          annotatedPatch: '@@ -0,0 +1 @@\n+<div onClick={onSave}>Save</div>',
+          addedLines: new Set([1]),
+          truncated: false,
+        },
+      ],
+      estimatedPromptChars: 100,
+    },
+    systemPrompt: a11yAgent.systemPrompt,
+    agentId: 'accessibility',
+    promptVersion: a11yAgent.promptVersion,
+    config: makePhase3Config({
+      reviewDeadlineMs: 10000,
+      nowFn: () => fakeNow,
+      sleepFn: async (ms) => {
+        slept.push(ms);
+        fakeNow += ms;
+      },
+      randomFn: () => 0,
+    }),
+    limiter,
+    deadlineAt: fakeNow + 10000,
+    maxAttempts: 2,
+    nowFn: () => fakeNow,
+    sleepFn: async (ms) => {
+      slept.push(ms);
+      fakeNow += ms;
+    },
+    randomFn: () => 0,
+    client: {
+      async createChatCompletion() {
+        attempts++;
+        if (attempts === 1) {
+          throw new RateLimitError(
+            429,
+            { error: { message: 'rate limit' } },
+            'rate limit',
+            new Headers({
+              'retry-after': '2',
+              'x-ratelimit-reset-tokens': '4s',
+              'x-ratelimit-reset-requests': '12h',
+            })
+          );
+        }
+        return {
+          finishReason: 'stop',
+          usage: { prompt_tokens: 150, completion_tokens: 20, total_tokens: 170 },
+          content: '{"findings":[]}',
+        };
+      },
+    },
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(slept, [4000]);
+});
+
+test('Phase 3 regression: Retry delay exceeding remaining review deadline aborts before scheduling and does not notify shared limiter', async () => {
+  const a11yAgent = getSpecialistAgents(['accessibility'])[0];
+  const sampleBatch = {
+    files: [
+      {
+        filename: 'src/ui/Banner.html',
+        status: 'modified' as const,
+        tier: 1 as const,
+        annotatedPatch: '@@ -1 +1 @@\n+<img src="/a.png">',
+        addedLines: new Set([1]),
+        truncated: false,
+      },
+    ],
+    estimatedPromptChars: 80,
+  };
+
+  // Case 1: Retry delay (15s) exceeds remaining deadline (10s) -> fails cleanly WITHOUT notifying limiter or sleeping
+  let fakeNow1 = 5000;
+  const slept1: number[] = [];
+  const logs1: string[] = [];
+  const limiter1 = createGlobalModelLimiter(2, {
+    nowFn: () => fakeNow1,
+    sleepFn: async (ms) => {
+      slept1.push(ms);
+      fakeNow1 += ms;
+    },
+    logger: { log: (m) => logs1.push(m) },
+  });
+
+  const failedOutcome = await executeBatchWithRetry({
+    batch: sampleBatch,
+    systemPrompt: a11yAgent.systemPrompt,
+    agentId: 'accessibility',
+    promptVersion: a11yAgent.promptVersion,
+    config: makePhase3Config({
+      reviewDeadlineMs: 10000,
+      nowFn: () => fakeNow1,
+      sleepFn: async (ms) => {
+        slept1.push(ms);
+        fakeNow1 += ms;
+      },
+      randomFn: () => 0,
+      logger: { log: (m) => logs1.push(m) },
+    }),
+    limiter: limiter1,
+    deadlineAt: fakeNow1 + 10000,
+    maxAttempts: 3,
+    nowFn: () => fakeNow1,
+    sleepFn: async (ms) => {
+      slept1.push(ms);
+      fakeNow1 += ms;
+    },
+    randomFn: () => 0,
+    client: {
+      async createChatCompletion() {
+        throw new RateLimitError(
+          429,
+          { error: { message: 'rate limit' } },
+          'rate limit',
+          new Headers({ 'x-ratelimit-reset-tokens': '15s' })
+        );
+      },
+    },
+  });
+
+  assert.equal(failedOutcome.ok, false);
+  if (!failedOutcome.ok) {
+    assert.equal(failedOutcome.errorCode, 'RATE_LIMITED');
+    assert.ok(failedOutcome.safeMessage.includes('Review deadline exceeded before retry.'));
+  }
+  assert.equal(limiter1.getCooldownRemainingMs(), 0);
+  assert.equal(slept1.length, 0);
+  assert.equal(logs1.some((l) => l.includes('ModelLimiter cooldown activated')), false);
+  assert.equal(logs1.some((l) => l.includes('Groq retry scheduled')), false);
+
+  // Case 2: Retry delay (3s) fits inside remaining deadline (10s) -> DOES notify limiter before sleeping & succeeds
+  let fakeNow2 = 5000;
+  let observedCooldownDuringSleep = 0;
+  let attempts2 = 0;
+  const limiter2 = createGlobalModelLimiter(2, {
+    nowFn: () => fakeNow2,
+    sleepFn: async (ms) => {
+      fakeNow2 += ms;
+    },
+  });
+
+  const recoveredOutcome = await executeBatchWithRetry({
+    batch: sampleBatch,
+    systemPrompt: a11yAgent.systemPrompt,
+    agentId: 'accessibility',
+    promptVersion: a11yAgent.promptVersion,
+    config: makePhase3Config({
+      reviewDeadlineMs: 10000,
+      nowFn: () => fakeNow2,
+      sleepFn: async (ms) => {
+        observedCooldownDuringSleep = limiter2.getCooldownRemainingMs();
+        fakeNow2 += ms;
+      },
+      randomFn: () => 0,
+    }),
+    limiter: limiter2,
+    deadlineAt: fakeNow2 + 10000,
+    maxAttempts: 3,
+    nowFn: () => fakeNow2,
+    sleepFn: async (ms) => {
+      observedCooldownDuringSleep = limiter2.getCooldownRemainingMs();
+      fakeNow2 += ms;
+    },
+    randomFn: () => 0,
+    client: {
+      async createChatCompletion() {
+        attempts2++;
+        if (attempts2 === 1) {
+          throw new RateLimitError(
+            429,
+            { error: { message: 'rate limit' } },
+            'rate limit',
+            new Headers({ 'x-ratelimit-reset-tokens': '3s' })
+          );
+        }
+        return {
+          finishReason: 'stop',
+          usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 },
+          content: '{"findings":[]}',
+        };
+      },
+    },
+  });
+
+  assert.equal(attempts2, 2);
+  assert.equal(recoveredOutcome.ok, true);
+  assert.equal(observedCooldownDuringSleep, 3000);
+});

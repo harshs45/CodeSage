@@ -22,7 +22,10 @@ import {
   ReviewFinding,
   ReviewUsage,
 } from '../types';
-import { GlobalModelConcurrencyLimiter } from './concurrencyLimiter';
+import {
+  GlobalModelConcurrencyLimiter,
+  MAX_RATE_LIMIT_COOLDOWN_MS,
+} from './concurrencyLimiter';
 import { validateModelResponse } from './responseValidator';
 
 export interface GroqCompletionParams {
@@ -241,25 +244,39 @@ export function parseDurationHeaderMs(raw: string, nowFn: () => number = Date.no
   return undefined;
 }
 
+export const MAX_REQUEST_RESET_HEADER_MS = 60000;
+
 export function parseRateLimitResetMs(
   headers: unknown,
   nowFn: () => number = Date.now
 ): number | undefined {
-  const candidates = [
-    readHeaderCaseInsensitive(headers, 'retry-after'),
-    readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-tokens'),
-    readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-requests'),
-  ];
+  const rawRetryAfter = readHeaderCaseInsensitive(headers, 'retry-after');
+  const rawTokenReset = readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-tokens');
+  const rawRequestReset = readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-requests');
 
-  let maxMs: number | undefined;
-  for (const raw of candidates) {
-    if (!raw) continue;
-    const parsed = parseDurationHeaderMs(raw, nowFn);
-    if (parsed !== undefined && (maxMs === undefined || parsed > maxMs)) {
-      maxMs = parsed;
-    }
+  const retryAfterMs = rawRetryAfter ? parseDurationHeaderMs(rawRetryAfter, nowFn) : undefined;
+  const tokenResetMs = rawTokenReset ? parseDurationHeaderMs(rawTokenReset, nowFn) : undefined;
+
+  const primaryCandidates: number[] = [];
+  if (retryAfterMs !== undefined) {
+    primaryCandidates.push(retryAfterMs);
   }
-  return maxMs;
+  if (tokenResetMs !== undefined) {
+    primaryCandidates.push(tokenResetMs);
+  }
+
+  // Prefer retry-after and token-reset headers; ignore unrelated request-reset headers when present.
+  if (primaryCandidates.length > 0) {
+    return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(...primaryCandidates));
+  }
+
+  // Fall back to x-ratelimit-reset-requests only when within a realistic per-minute RPM window.
+  const requestResetMs = rawRequestReset ? parseDurationHeaderMs(rawRequestReset, nowFn) : undefined;
+  if (requestResetMs !== undefined && requestResetMs <= MAX_REQUEST_RESET_HEADER_MS) {
+    return requestResetMs;
+  }
+
+  return undefined;
 }
 
 interface ErrorWithStatus {
@@ -831,21 +848,28 @@ export async function executeBatchWithRetry(params: {
       let delayMs: number;
       if (classified.errorCode === 'RATE_LIMITED') {
         const fallbackRateDelay = Math.min(30000, 5000 * Math.pow(3, attempt - 1));
-        delayMs = (classified.retryAfterMs ?? fallbackRateDelay) + jitterMs;
-        limiter?.notifyRateLimit(delayMs, agentId);
+        const rawRateDelayMs = (classified.retryAfterMs ?? fallbackRateDelay) + jitterMs;
+        delayMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(0, rawRateDelayMs));
       } else {
         const baseBackoffMs = 500 * Math.pow(2, attempt - 1);
-        delayMs = (classified.retryAfterMs ?? baseBackoffMs) + jitterMs;
+        delayMs = Math.min(
+          MAX_RATE_LIMIT_COOLDOWN_MS,
+          Math.max(0, (classified.retryAfterMs ?? baseBackoffMs) + jitterMs)
+        );
       }
 
       const remainingAfterErr = deadlineAt - nowFn();
-      if (delayMs >= remainingAfterErr) {
+      if (remainingAfterErr <= 0 || delayMs >= remainingAfterErr) {
         return {
           ok: false,
           kind: 'batch_failed',
           errorCode: classified.errorCode,
           safeMessage: `${classified.safeMessage} Review deadline exceeded before retry.`,
         };
+      }
+
+      if (classified.errorCode === 'RATE_LIMITED' && delayMs > 0) {
+        limiter?.notifyRateLimit(delayMs, agentId);
       }
 
       config.logger?.log(
