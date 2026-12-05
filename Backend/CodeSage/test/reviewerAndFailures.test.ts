@@ -486,6 +486,7 @@ test('dist/server.js starts cleanly with valid test env, serves /health, and rej
   const serverEntry = path.resolve(process.cwd(), 'dist', 'server.js');
   const testPort = 45991;
   const child = spawn(process.execPath, [serverEntry], {
+    cwd: os.tmpdir(),
     env: {
       PATH: process.env.PATH ?? '',
       PORT: String(testPort),

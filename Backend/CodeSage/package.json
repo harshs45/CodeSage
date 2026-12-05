@@ -11,6 +11,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "verify:groq": "npm run build && node dist/scripts/verifyGroq.js",
+    "publish:fixture": "npm run build && node dist/scripts/publishFixture.js",
     "replay": "tsc -p tsconfig.test.json && node .test-dist/test/replayWebhook.js",
     "test": "tsc -p tsconfig.test.json && node --test .test-dist/test/*.test.js"
   },

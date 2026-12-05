@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { loadAppConfig } from './config';
-import { createGitHubPullRequestClient } from './github';
+import { createGitHubClients } from './github';
 import { createApp } from './app';
 import { createDefaultGroqClient, runPullRequestReview } from './reviewer/reviewAgent';
 import { ReviewInput, ReviewResult } from './types';
@@ -10,10 +10,10 @@ function startServer(): void {
 
   // Startup must never depend on Groq or GitHub reachability; log non-secret config summary only.
   console.log(
-    `CodeSage starting (port=${config.port}, appId=${config.githubAppId}, model=${config.groqModel}, maxConcurrent=${config.maxConcurrentReviews})`
+    `CodeSage starting (port=${config.port}, appId=${config.githubAppId}, model=${config.groqModel}, maxConcurrent=${config.maxConcurrentReviews}, checkRunEnabled=${config.checkRunEnabled})`
   );
 
-  const githubClient = createGitHubPullRequestClient({
+  const { prClient, checksClient } = createGitHubClients({
     appId: config.githubAppId,
     privateKey: config.githubPrivateKey,
   });
@@ -22,16 +22,18 @@ function startServer(): void {
 
   const codeSageApp = createApp({
     config,
-    githubClient,
+    githubClient: prClient,
+    checksClient: config.checkRunEnabled ? checksClient : undefined,
     reviewer: {
       review(
         input: ReviewInput,
         headSha: string,
-        options?: { hitFileListingCap?: boolean }
+        options?: { hitFileListingCap?: boolean; signal?: AbortSignal }
       ): Promise<ReviewResult> {
         return runPullRequestReview(input, {
           headSha,
           hitFileListingCap: options?.hitFileListingCap,
+          signal: options?.signal,
           client: groqClient,
           config: {
             model: config.groqModel,

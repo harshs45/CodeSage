@@ -89,3 +89,42 @@ export type ReviewResult =
       errorCode: ReviewErrorCode;
       safeMessage: string;
     };
+
+export type CheckRunConclusion = 'success' | 'neutral' | 'cancelled';
+
+export type CheckAnnotationLevel = 'notice' | 'warning' | 'failure';
+
+export interface CheckAnnotationInput {
+  path: string;
+  start_line: number;
+  end_line: number;
+  annotation_level: CheckAnnotationLevel;
+  title: string;
+  message: string;
+}
+
+export interface CheckRunOutputPayload {
+  title: string;
+  summary: string;
+  text: string;
+  annotations: CheckAnnotationInput[];
+  conclusion: CheckRunConclusion;
+  notAnnotated: number;
+}
+
+export interface CheckPublishOutcome {
+  status:
+    | 'published'
+    | 'partial'
+    | 'skipped_existing'
+    | 'cancelled'
+    | 'interrupted'
+    | 'permission_denied'
+    | 'rejected_fork'
+    | 'failed';
+  checkRunId?: number;
+  postedAnnotations: number;
+  totalAnnotations: number;
+  errorCode?: string;
+  safeMessage?: string;
+}

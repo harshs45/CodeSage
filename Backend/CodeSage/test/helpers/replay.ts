@@ -24,6 +24,11 @@ export function createTestConfig(overrides: Partial<AppConfig> = {}): AppConfig 
     deliveryCacheTtlMs: 3600000,
     deliveryCacheMaxSize: 1000,
     shutdownGraceMs: 2000,
+    checkRunEnabled: false,
+    checkRunName: 'CodeSage Review',
+    maxAnnotationsPerRun: 200,
+    checkRunRequestTimeoutMs: 15000,
+    checkRunPublishBudgetMs: 45000,
     ...overrides,
   };
 }

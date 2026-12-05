@@ -24,6 +24,31 @@ test('loadAppConfig parses valid environment and normalizes private key newlines
   assert.equal(config.groqModel, 'test-model-id');
   assert.equal(config.maxFilesPerReview, 30);
   assert.equal(config.maxConcurrentReviews, 2);
+  assert.equal(config.shutdownGraceMs, 20000);
+  assert.equal(config.checkRunEnabled, true);
+  assert.equal(config.checkRunName, 'CodeSage Review');
+  assert.equal(config.maxAnnotationsPerRun, 200);
+  assert.equal(config.checkRunRequestTimeoutMs, 15000);
+  assert.equal(config.checkRunPublishBudgetMs, 45000);
+});
+
+test('loadAppConfig parses Phase 2 Check Run overrides and validates CHECK_RUN_ENABLED', () => {
+  const custom = loadAppConfig({
+    ...VALID_ENV,
+    CHECK_RUN_ENABLED: 'false',
+    CHECK_RUN_NAME: 'Custom Check',
+    MAX_ANNOTATIONS_PER_RUN: '150',
+    SHUTDOWN_GRACE_MS: '15000',
+  });
+  assert.equal(custom.checkRunEnabled, false);
+  assert.equal(custom.checkRunName, 'Custom Check');
+  assert.equal(custom.maxAnnotationsPerRun, 150);
+  assert.equal(custom.shutdownGraceMs, 15000);
+
+  assert.throws(
+    () => loadAppConfig({ ...VALID_ENV, CHECK_RUN_ENABLED: 'invalid' }),
+    /CHECK_RUN_ENABLED/
+  );
 });
 
 test('loadAppConfig defaults PORT to 3000 and does not require GITHUB_CLIENT_ID', () => {
@@ -54,4 +79,15 @@ test('loadAppConfig fails fast when any required Phase 1 env var is missing', ()
 test('loadAppConfig rejects invalid PORT and non-boolean GROQ_USE_JSON_MODE', () => {
   assert.throws(() => loadAppConfig({ ...VALID_ENV, PORT: '99999' }), /PORT/);
   assert.throws(() => loadAppConfig({ ...VALID_ENV, GROQ_USE_JSON_MODE: 'maybe' }), /GROQ_USE_JSON_MODE/);
+});
+
+// Harmless webhook-trigger verification test for Phase 2 live PR check
+test('loadAppConfig trims CHECK_RUN_NAME and enforces 100-char max length', () => {
+  const trimmed = loadAppConfig({ ...VALID_ENV, CHECK_RUN_NAME: '  CodeSage Advisory  ' });
+  assert.equal(trimmed.checkRunName, 'CodeSage Advisory');
+
+  assert.throws(
+    () => loadAppConfig({ ...VALID_ENV, CHECK_RUN_NAME: 'x'.repeat(101) }),
+    /CHECK_RUN_NAME/
+  );
 });
