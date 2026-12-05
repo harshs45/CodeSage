@@ -168,8 +168,9 @@ async function runSingleSpecialistAgent(params: {
   sleepFn: (ms: number) => Promise<void>;
   randomFn: () => number;
   signal?: AbortSignal;
+  onActiveObserved?: (activeCount: number) => void;
 }): Promise<SingleAgentExecutionResult> {
-  const { entry, config, client, limiter, budgetTracker, estimatedTokens, deadlineAt, maxAttempts, nowFn, sleepFn, randomFn, signal } =
+  const { entry, config, client, limiter, budgetTracker, estimatedTokens, deadlineAt, maxAttempts, nowFn, sleepFn, randomFn, signal, onActiveObserved } =
     params;
 
   const pendingBatches = [...entry.routedBatchPlan.batches];
@@ -189,134 +190,143 @@ async function runSingleSpecialistAgent(params: {
   let totalTokens = 0;
   let hasUsage = false;
 
-  while (pendingBatches.length > 0) {
-    const batch = pendingBatches.shift()!;
-    totalAttempted++;
+  try {
+    while (pendingBatches.length > 0) {
+      const batch = pendingBatches.shift()!;
+      totalAttempted++;
 
-    const outcome = await executeBatchWithRetry({
-      batch,
-      systemPrompt: entry.agent.systemPrompt,
-      agentId: entry.agent.id,
-      promptVersion: entry.agent.promptVersion,
-      config,
-      client,
-      limiter,
-      budgetTracker,
-      deadlineAt,
-      maxAttempts,
-      nowFn,
-      sleepFn,
-      randomFn,
-      signal,
-    });
+      const outcome = await executeBatchWithRetry({
+        batch,
+        systemPrompt: entry.agent.systemPrompt,
+        agentId: entry.agent.id,
+        promptVersion: entry.agent.promptVersion,
+        config,
+        client,
+        limiter,
+        budgetTracker,
+        deadlineAt,
+        maxAttempts,
+        nowFn,
+        sleepFn,
+        randomFn,
+        signal,
+        onActiveObserved,
+      });
 
-    if (outcome.ok) {
-      batchesExecuted++;
-      rawAnchored.push(...outcome.anchored);
-      rawUnanchored.push(...outcome.unanchored);
-      for (const file of batch.files) {
-        completedChunksByFile.set(
-          file.filename,
-          (completedChunksByFile.get(file.filename) ?? 0) + 1
-        );
-      }
-      if (outcome.usage) {
-        hasUsage = true;
-        promptTokens += outcome.usage.promptTokens;
-        completionTokens += outcome.usage.completionTokens;
-        totalTokens += outcome.usage.totalTokens;
-      }
-      continue;
-    }
-
-    if (outcome.kind === 'aborted') {
-      return {
-        report: {
-          agentId: entry.agent.id,
-          promptVersion: entry.agent.promptVersion,
-          status: 'aborted',
-          filesRouted: entry.work.filesRouted,
-          batchesExecuted,
-          batchesPlanned: Math.max(entry.work.batches.length, totalAttempted),
-          findingsCount: 0,
-          estimatedTokens,
-          errorCode: outcome.errorCode,
-          safeMessage: outcome.safeMessage,
-        },
-        anchored: [],
-        unanchored: [],
-        completedFiles: new Set(),
-        truncatedFiles: new Set(),
-        failedFiles: new Map(),
-        aborted: true,
-      };
-    }
-
-    if (outcome.kind === 'fatal') {
-      return {
-        report: {
-          agentId: entry.agent.id,
-          promptVersion: entry.agent.promptVersion,
-          status: 'failed',
-          filesRouted: entry.work.filesRouted,
-          batchesExecuted,
-          batchesPlanned: Math.max(entry.work.batches.length, totalAttempted),
-          findingsCount: 0,
-          estimatedTokens,
-          errorCode: outcome.errorCode,
-          safeMessage: outcome.safeMessage,
-        },
-        anchored: [],
-        unanchored: [],
-        completedFiles: new Set(),
-        truncatedFiles: new Set(),
-        failedFiles: new Map(),
-        fatalError: { errorCode: outcome.errorCode, safeMessage: outcome.safeMessage },
-      };
-    }
-
-    if (outcome.kind === 'reduce_context' && dynamicSplitsUsed < maxDynamicSplits) {
-      const split = splitBatchOnContextLimit(batch);
-      if (split) {
-        dynamicSplitsUsed++;
-        pendingBatches.unshift(split.halves[0], split.halves[1]);
-        continue;
-      }
-    }
-
-    if (outcome.kind === 'budget_exceeded') {
-      hitBudgetMidRun = true;
-      for (const file of batch.files) {
-        failedChunksByFile.set(file.filename, outcome.safeMessage);
-      }
-      for (const rem of pendingBatches) {
-        for (const file of rem.files) {
-          failedChunksByFile.set(file.filename, outcome.safeMessage);
-        }
-      }
-      lastBatchError = { errorCode: outcome.errorCode, safeMessage: outcome.safeMessage };
-      break;
-    }
-
-    lastBatchError = { errorCode: outcome.errorCode, safeMessage: outcome.safeMessage };
-    for (const file of batch.files) {
-      failedChunksByFile.set(
-        file.filename,
-        `batch failed (${outcome.errorCode}): ${outcome.safeMessage}`
-      );
-    }
-
-    if (batchesExecuted === 0 || outcome.errorCode === 'TIMEOUT') {
-      for (const rem of pendingBatches) {
-        for (const file of rem.files) {
-          failedChunksByFile.set(
+      if (outcome.ok) {
+        batchesExecuted++;
+        rawAnchored.push(...outcome.anchored);
+        rawUnanchored.push(...outcome.unanchored);
+        for (const file of batch.files) {
+          completedChunksByFile.set(
             file.filename,
-            `batch skipped after ${outcome.errorCode}: ${outcome.safeMessage}`
+            (completedChunksByFile.get(file.filename) ?? 0) + 1
           );
         }
+        if (outcome.usage) {
+          hasUsage = true;
+          promptTokens += outcome.usage.promptTokens;
+          completionTokens += outcome.usage.completionTokens;
+          totalTokens += outcome.usage.totalTokens;
+        }
+        continue;
       }
-      break;
+
+      if (outcome.kind === 'aborted') {
+        return {
+          report: {
+            agentId: entry.agent.id,
+            promptVersion: entry.agent.promptVersion,
+            status: 'aborted',
+            filesRouted: entry.work.filesRouted,
+            batchesExecuted,
+            batchesPlanned: Math.max(entry.work.batches.length, totalAttempted),
+            findingsCount: 0,
+            estimatedTokens,
+            errorCode: outcome.errorCode,
+            safeMessage: outcome.safeMessage,
+          },
+          anchored: [],
+          unanchored: [],
+          completedFiles: new Set(),
+          truncatedFiles: new Set(),
+          failedFiles: new Map(),
+          aborted: true,
+        };
+      }
+
+      if (outcome.kind === 'fatal') {
+        return {
+          report: {
+            agentId: entry.agent.id,
+            promptVersion: entry.agent.promptVersion,
+            status: 'failed',
+            filesRouted: entry.work.filesRouted,
+            batchesExecuted,
+            batchesPlanned: Math.max(entry.work.batches.length, totalAttempted),
+            findingsCount: 0,
+            estimatedTokens,
+            errorCode: outcome.errorCode,
+            safeMessage: outcome.safeMessage,
+          },
+          anchored: [],
+          unanchored: [],
+          completedFiles: new Set(),
+          truncatedFiles: new Set(),
+          failedFiles: new Map(),
+          fatalError: { errorCode: outcome.errorCode, safeMessage: outcome.safeMessage },
+        };
+      }
+
+      if (outcome.kind === 'reduce_context' && dynamicSplitsUsed < maxDynamicSplits) {
+        const split = splitBatchOnContextLimit(batch);
+        if (split) {
+          dynamicSplitsUsed++;
+          pendingBatches.unshift(split.halves[0], split.halves[1]);
+          continue;
+        }
+      }
+
+      if (outcome.kind === 'budget_exceeded') {
+        hitBudgetMidRun = true;
+        lastBatchError = { errorCode: outcome.errorCode, safeMessage: outcome.safeMessage };
+        // Only record per-file failures here when earlier batches of this agent already succeeded;
+        // if batchesExecuted === 0, the agent becomes 'budget_skipped' and its files are reported once below.
+        if (batchesExecuted > 0) {
+          for (const file of batch.files) {
+            failedChunksByFile.set(file.filename, outcome.safeMessage);
+          }
+          for (const rem of pendingBatches) {
+            for (const file of rem.files) {
+              failedChunksByFile.set(file.filename, outcome.safeMessage);
+            }
+          }
+        }
+        break;
+      }
+
+      lastBatchError = { errorCode: outcome.errorCode, safeMessage: outcome.safeMessage };
+      for (const file of batch.files) {
+        failedChunksByFile.set(
+          file.filename,
+          `batch failed (${outcome.errorCode}): ${outcome.safeMessage}`
+        );
+      }
+
+      if (batchesExecuted === 0 || outcome.errorCode === 'TIMEOUT') {
+        for (const rem of pendingBatches) {
+          for (const file of rem.files) {
+            failedChunksByFile.set(
+              file.filename,
+              `batch skipped after ${outcome.errorCode}: ${outcome.safeMessage}`
+            );
+          }
+        }
+        break;
+      }
     }
+  } finally {
+    budgetTracker.releaseUnusedReserve(entry.agent.id);
   }
 
   const completedFiles = new Set<string>(completedChunksByFile.keys());
@@ -484,8 +494,17 @@ export async function runPullRequestReview(
 
   const limiter =
     options.modelLimiter ??
-    createGlobalModelLimiter(options.config.maxConcurrentModelCalls ?? 2);
-  const budgetTracker = new ReviewBudgetTracker({ tokenCap, costCapUsd, pricing });
+    createGlobalModelLimiter(options.config.maxConcurrentModelCalls ?? 2, {
+      nowFn,
+      sleepFn,
+      logger: options.config.logger,
+    });
+  const budgetTracker = new ReviewBudgetTracker({
+    tokenCap,
+    costCapUsd,
+    pricing,
+    reservedByAgent: budgetAllocation.reservedTokensByAgent,
+  });
 
   const reportsById = new Map<AgentId, AgentExecutionReport>();
   const dispatchQueue: AgentPlanEntry[] = [];
@@ -554,6 +573,12 @@ export async function runPullRequestReview(
 
   let fatalAbort: { errorCode: ReviewErrorCode; safeMessage: string } | null = null;
   let wasAborted = false;
+  let maxConcurrentObserved = 0;
+  const recordActiveObserved = (count: number) => {
+    if (count > maxConcurrentObserved) {
+      maxConcurrentObserved = count;
+    }
+  };
   const agentResults = new Map<AgentId, SingleAgentExecutionResult>();
   let nextQueueIdx = 0;
   const workerCount = Math.min(limiter.getMaxConcurrent(), Math.max(1, dispatchQueue.length));
@@ -583,6 +608,7 @@ export async function runPullRequestReview(
         sleepFn,
         randomFn,
         signal: options.signal,
+        onActiveObserved: recordActiveObserved,
       });
 
       agentResults.set(entry.agent.id, res);
@@ -777,6 +803,8 @@ export async function runPullRequestReview(
       ...(costCapUsd !== undefined ? { costCapUsd } : {}),
       estimatedCostUsd: budgetSummary.estimatedCostUsd,
       agentsSkippedByBudget: agentsSkippedByBudgetIds,
+      maxConcurrentModelCallsObserved: maxConcurrentObserved,
+      maxConcurrentModelCallsLimit: limiter.getMaxConcurrent(),
     },
   };
 }

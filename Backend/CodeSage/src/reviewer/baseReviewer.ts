@@ -50,6 +50,11 @@ export interface GroqCompletionClient {
   ): Promise<GroqCompletionResponse>;
 }
 
+export interface ReviewerLogger {
+  log: (message: string) => void;
+  error?: (message: string) => void;
+}
+
 export interface BaseExecutionConfig {
   model: string;
   useJsonMode: boolean;
@@ -60,6 +65,7 @@ export interface BaseExecutionConfig {
   sleepFn?: (ms: number) => Promise<void>;
   nowFn?: () => number;
   randomFn?: () => number;
+  logger?: ReviewerLogger;
 }
 
 export interface PromptBuildOptions {
@@ -178,32 +184,82 @@ export interface ClassifiedProviderError {
   reduceContext?: boolean;
 }
 
-function parseRetryAfterMs(headers: unknown): number | undefined {
+function readHeaderCaseInsensitive(headers: unknown, targetKey: string): string | null {
   if (!headers || typeof headers !== 'object') {
-    return undefined;
+    return null;
   }
-  let raw: string | null = null;
   if ('get' in headers && typeof (headers as { get: unknown }).get === 'function') {
-    raw = (headers as { get: (k: string) => string | null }).get('retry-after');
-  } else {
-    const rec = headers as Record<string, unknown>;
-    const val = rec['retry-after'] ?? rec['Retry-After'];
-    if (typeof val === 'string' || typeof val === 'number') {
-      raw = String(val);
+    const val = (headers as { get: (k: string) => string | null }).get(targetKey);
+    return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+  }
+  const lowerTarget = targetKey.toLowerCase();
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === lowerTarget && (typeof v === 'string' || typeof v === 'number')) {
+      const str = String(v).trim();
+      return str.length > 0 ? str : null;
     }
   }
-  if (!raw) {
+  return null;
+}
+
+const COMPOUND_DURATION_FULL_REGEX = /^(?:\d+(?:\.\d+)?(?:ms|h|m|s))+$/i;
+const COMPOUND_DURATION_PART_REGEX = /(\d+(?:\.\d+)?)(ms|h|m|s)/gi;
+
+export function parseDurationHeaderMs(raw: string, nowFn: () => number = Date.now): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) {
     return undefined;
   }
-  const seconds = Number(raw);
+
+  const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds >= 0) {
     return Math.round(seconds * 1000);
   }
-  const dateMs = Date.parse(raw);
+
+  if (COMPOUND_DURATION_FULL_REGEX.test(trimmed)) {
+    let totalMs = 0;
+    COMPOUND_DURATION_PART_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = COMPOUND_DURATION_PART_REGEX.exec(trimmed)) !== null) {
+      const value = Number(match[1]);
+      const unit = match[2].toLowerCase();
+      if (!Number.isFinite(value) || value < 0) {
+        return undefined;
+      }
+      if (unit === 'ms') totalMs += value;
+      else if (unit === 's') totalMs += value * 1000;
+      else if (unit === 'm') totalMs += value * 60000;
+      else if (unit === 'h') totalMs += value * 3600000;
+    }
+    return Math.round(totalMs);
+  }
+
+  const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    return Math.max(0, dateMs - Date.now());
+    return Math.max(0, dateMs - nowFn());
   }
   return undefined;
+}
+
+export function parseRateLimitResetMs(
+  headers: unknown,
+  nowFn: () => number = Date.now
+): number | undefined {
+  const candidates = [
+    readHeaderCaseInsensitive(headers, 'retry-after'),
+    readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-tokens'),
+    readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-requests'),
+  ];
+
+  let maxMs: number | undefined;
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const parsed = parseDurationHeaderMs(raw, nowFn);
+    if (parsed !== undefined && (maxMs === undefined || parsed > maxMs)) {
+      maxMs = parsed;
+    }
+  }
+  return maxMs;
 }
 
 interface ErrorWithStatus {
@@ -214,7 +270,10 @@ interface ErrorWithStatus {
   headers?: unknown;
 }
 
-export function classifyGroqError(err: unknown): ClassifiedProviderError {
+export function classifyGroqError(
+  err: unknown,
+  nowFn: () => number = Date.now
+): ClassifiedProviderError {
   if (err instanceof APIConnectionTimeoutError) {
     return {
       errorCode: 'TIMEOUT',
@@ -252,7 +311,7 @@ export function classifyGroqError(err: unknown): ClassifiedProviderError {
       errorCode: 'RATE_LIMITED',
       safeMessage: 'Groq API rate limit exceeded (429).',
       retryable: true,
-      retryAfterMs: parseRetryAfterMs(err.headers),
+      retryAfterMs: parseRateLimitResetMs(err.headers, nowFn),
     };
   }
 
@@ -333,7 +392,7 @@ export function classifyGroqError(err: unknown): ClassifiedProviderError {
         errorCode: 'RATE_LIMITED',
         safeMessage: 'Groq API rate limit exceeded (429).',
         retryable: true,
-        retryAfterMs: parseRetryAfterMs(e.headers),
+        retryAfterMs: parseRateLimitResetMs(e.headers, nowFn),
       };
     }
     if (e.status === 413) {
@@ -419,9 +478,43 @@ export function splitBatchOnContextLimit(
   return null;
 }
 
+export const MIN_PERMITTED_COMPLETION_TOKENS = 512;
+
+export interface CallReservation {
+  commitmentId: number;
+  committedPromptTokens: number;
+  committedCompletionTokens: number;
+  committedCostUsd: number;
+}
+
 export interface BatchChargeTracker {
-  canAffordCall: (estimatedPromptTokens: number, estimatedCompletionTokens: number) => boolean;
-  recordAttempt: (promptTokens: number, completionTokens: number) => void;
+  canAffordCall: (
+    agentId: AgentId | undefined,
+    estimatedPromptTokens: number,
+    estimatedCompletionTokens: number
+  ) => boolean;
+  recordAttempt: (
+    agentId: AgentId | undefined,
+    promptTokens: number,
+    completionTokens: number
+  ) => void;
+  tryReserveCall?: (
+    agentId: AgentId | undefined,
+    estimatedPromptTokens: number,
+    estimatedCompletionTokens: number
+  ) => number | null;
+  tryReserveBoundedCall?: (
+    agentId: AgentId | undefined,
+    estimatedPromptTokens: number,
+    desiredCompletionTokens: number,
+    minCompletionTokens: number
+  ) => CallReservation | null;
+  settleCommitment?: (
+    commitmentId: number,
+    actualPromptTokens: number,
+    actualCompletionTokens: number
+  ) => void;
+  cancelCommitment?: (commitmentId: number) => void;
 }
 
 export type SingleBatchOutcome =
@@ -453,6 +546,7 @@ export async function executeBatchWithRetry(params: {
   sleepFn: (ms: number) => Promise<void>;
   randomFn: () => number;
   signal?: AbortSignal;
+  onActiveObserved?: (activeCount: number) => void;
 }): Promise<SingleBatchOutcome> {
   const {
     batch,
@@ -469,11 +563,13 @@ export async function executeBatchWithRetry(params: {
     sleepFn,
     randomFn,
     signal,
+    onActiveObserved,
   } = params;
 
   const userPrompt = buildUserDiffPrompt(batch.files);
   const estPromptTokens = Math.ceil((systemPrompt.length + userPrompt.length) / 4);
-  const estCompletionTokens = Math.min(config.maxModelOutputTokens, 512);
+  const desiredCompletionTokens = config.maxModelOutputTokens;
+  const minCompletionTokens = Math.min(desiredCompletionTokens, MIN_PERMITTED_COMPLETION_TOKENS);
 
   let attempt = 0;
   while (attempt < maxAttempts) {
@@ -483,15 +579,6 @@ export async function executeBatchWithRetry(params: {
         kind: 'aborted',
         errorCode: 'TIMEOUT',
         safeMessage: 'Review aborted due to supersede or shutdown.',
-      };
-    }
-
-    if (budgetTracker && !budgetTracker.canAffordCall(estPromptTokens, estCompletionTokens)) {
-      return {
-        ok: false,
-        kind: 'budget_exceeded',
-        errorCode: 'RATE_LIMITED',
-        safeMessage: 'Per-review token or cost budget exceeded before model call.',
       };
     }
 
@@ -506,20 +593,66 @@ export async function executeBatchWithRetry(params: {
       };
     }
 
-    const requestTimeoutMs = Math.min(config.requestTimeoutMs, remainingBudgetMs);
-    const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
-    if (signal) {
-      signal.addEventListener('abort', onExternalAbort, { once: true });
+    let commitmentId: number | null = null;
+    let committedCompletionTokens = desiredCompletionTokens;
+    if (budgetTracker) {
+      if (budgetTracker.tryReserveBoundedCall) {
+        const reservation = budgetTracker.tryReserveBoundedCall(
+          agentId,
+          estPromptTokens,
+          desiredCompletionTokens,
+          minCompletionTokens
+        );
+        if (!reservation) {
+          return {
+            ok: false,
+            kind: 'budget_exceeded',
+            errorCode: 'RATE_LIMITED',
+            safeMessage: 'Per-review token or cost budget exceeded before model call.',
+          };
+        }
+        commitmentId = reservation.commitmentId;
+        committedCompletionTokens = reservation.committedCompletionTokens;
+      } else if (budgetTracker.tryReserveCall) {
+        commitmentId = budgetTracker.tryReserveCall(agentId, estPromptTokens, desiredCompletionTokens);
+        if (commitmentId === null) {
+          return {
+            ok: false,
+            kind: 'budget_exceeded',
+            errorCode: 'RATE_LIMITED',
+            safeMessage: 'Per-review token or cost budget exceeded before model call.',
+          };
+        }
+      } else if (!budgetTracker.canAffordCall(agentId, estPromptTokens, desiredCompletionTokens)) {
+        return {
+          ok: false,
+          kind: 'budget_exceeded',
+          errorCode: 'RATE_LIMITED',
+          safeMessage: 'Per-review token or cost budget exceeded before model call.',
+        };
+      }
     }
-    const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
 
+    // Wait controller only aborts on external supersede/shutdown or overall review deadline —
+    // NOT per-request HTTP timeout (which starts only once the HTTP call is dispatched).
+    const waitController = new AbortController();
+    const onExternalAbortForWait = () => waitController.abort();
+    if (signal) {
+      signal.addEventListener('abort', onExternalAbortForWait, { once: true });
+    }
+    const deadlineWaitTimer = setTimeout(() => waitController.abort(), remainingBudgetMs);
+
+    let httpDispatched = false;
     let callCompleted = false;
+    let httpTimer: NodeJS.Timeout | undefined;
+    let onWaitAbortForHttp: (() => void) | undefined;
+    let httpController: AbortController | undefined;
+
     try {
       const completionParams: GroqCompletionParams = {
         model: config.model,
         temperature: 0.1,
-        max_completion_tokens: config.maxModelOutputTokens,
+        max_completion_tokens: committedCompletionTokens,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
@@ -530,24 +663,57 @@ export async function executeBatchWithRetry(params: {
         completionParams.response_format = { type: 'json_object' };
       }
 
-      const invoke = () =>
-        client.createChatCompletion(completionParams, {
-          timeoutMs: requestTimeoutMs,
-          signal: controller.signal,
+      const invoke = async () => {
+        const remainingAfterWaitMs = deadlineAt - nowFn();
+        if (remainingAfterWaitMs <= 0) {
+          const dlErr = new Error('Overall PR review deadline exceeded before model call.');
+          dlErr.name = 'AbortError';
+          throw dlErr;
+        }
+        if (signal?.aborted || waitController.signal.aborted) {
+          const abErr = new Error('Model call aborted before HTTP dispatch.');
+          abErr.name = 'AbortError';
+          throw abErr;
+        }
+
+        const effectiveHttpTimeoutMs = Math.min(config.requestTimeoutMs, remainingAfterWaitMs);
+        httpController = new AbortController();
+        onWaitAbortForHttp = () => httpController!.abort();
+        waitController.signal.addEventListener('abort', onWaitAbortForHttp, { once: true });
+        httpTimer = setTimeout(() => httpController!.abort(), effectiveHttpTimeoutMs);
+
+        httpDispatched = true;
+        return client.createChatCompletion(completionParams, {
+          timeoutMs: effectiveHttpTimeoutMs,
+          signal: httpController.signal,
         });
+      };
 
       const response = limiter
-        ? await limiter.runWithLimit(invoke, controller.signal)
-        : await invoke();
+        ? await limiter.runWithLimit(invoke, waitController.signal, onActiveObserved)
+        : await (() => {
+            onActiveObserved?.(1);
+            return invoke();
+          })();
 
       callCompleted = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onExternalAbort);
+      clearTimeout(deadlineWaitTimer);
+      if (httpTimer) clearTimeout(httpTimer);
+      signal?.removeEventListener('abort', onExternalAbortForWait);
+      if (onWaitAbortForHttp) {
+        waitController.signal.removeEventListener('abort', onWaitAbortForHttp);
+      }
 
       if (budgetTracker) {
         const usedPrompt = response.usage?.prompt_tokens ?? estPromptTokens;
-        const usedCompletion = response.usage?.completion_tokens ?? 0;
-        budgetTracker.recordAttempt(usedPrompt, usedCompletion);
+        const usedCompletion =
+          response.usage?.completion_tokens ??
+          (response.content ? Math.ceil(response.content.length / 4) : 0);
+        if (commitmentId !== null && budgetTracker.settleCommitment) {
+          budgetTracker.settleCommitment(commitmentId, usedPrompt, usedCompletion);
+        } else {
+          budgetTracker.recordAttempt(agentId, usedPrompt, usedCompletion);
+        }
       }
 
       const validation = validateModelResponse({
@@ -586,15 +752,17 @@ export async function executeBatchWithRetry(params: {
         usage,
       };
     } catch (err) {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onExternalAbort);
-
-      if (!callCompleted && budgetTracker && !signal?.aborted) {
-        // Count failed remote calls (except local pre-dispatch abort) conservatively toward retry budget.
-        budgetTracker.recordAttempt(estPromptTokens, 0);
+      clearTimeout(deadlineWaitTimer);
+      if (httpTimer) clearTimeout(httpTimer);
+      signal?.removeEventListener('abort', onExternalAbortForWait);
+      if (onWaitAbortForHttp) {
+        waitController.signal.removeEventListener('abort', onWaitAbortForHttp);
       }
 
       if (signal?.aborted) {
+        if (commitmentId !== null && budgetTracker?.cancelCommitment) {
+          budgetTracker.cancelCommitment(commitmentId);
+        }
         return {
           ok: false,
           kind: 'aborted',
@@ -603,7 +771,31 @@ export async function executeBatchWithRetry(params: {
         };
       }
 
-      const classified = classifyGroqError(err);
+      const classified = classifyGroqError(err, nowFn);
+      if (!callCompleted && budgetTracker) {
+        if (!httpDispatched || classified.errorCode === 'RATE_LIMITED') {
+          // Never charge tokens for pre-dispatch aborts/timeouts or rejected 429 responses.
+          if (commitmentId !== null && budgetTracker.cancelCommitment) {
+            budgetTracker.cancelCommitment(commitmentId);
+          }
+        } else {
+          if (commitmentId !== null && budgetTracker.settleCommitment) {
+            budgetTracker.settleCommitment(commitmentId, estPromptTokens, 0);
+          } else {
+            budgetTracker.recordAttempt(agentId, estPromptTokens, 0);
+          }
+        }
+      }
+
+      if (!httpDispatched && waitController.signal.aborted) {
+        return {
+          ok: false,
+          kind: 'batch_failed',
+          errorCode: 'TIMEOUT',
+          safeMessage: 'Overall PR review deadline exceeded while waiting to dispatch.',
+        };
+      }
+
       if (classified.reduceContext) {
         return {
           ok: false,
@@ -624,6 +816,9 @@ export async function executeBatchWithRetry(params: {
       }
 
       if (attempt >= maxAttempts) {
+        config.logger?.error?.(
+          `Groq retries exhausted: agent=${sanitizeSingleLine(agentId ?? 'default', 40)} attempts=${attempt} errorCode=${classified.errorCode}`
+        );
         return {
           ok: false,
           kind: 'batch_failed',
@@ -632,12 +827,16 @@ export async function executeBatchWithRetry(params: {
         };
       }
 
-      const baseBackoffMs = 500 * Math.pow(2, attempt - 1);
       const jitterMs = Math.floor(randomFn() * 250);
-      const delayMs =
-        classified.retryAfterMs !== undefined
-          ? classified.retryAfterMs + jitterMs
-          : baseBackoffMs + jitterMs;
+      let delayMs: number;
+      if (classified.errorCode === 'RATE_LIMITED') {
+        const fallbackRateDelay = Math.min(30000, 5000 * Math.pow(3, attempt - 1));
+        delayMs = (classified.retryAfterMs ?? fallbackRateDelay) + jitterMs;
+        limiter?.notifyRateLimit(delayMs, agentId);
+      } else {
+        const baseBackoffMs = 500 * Math.pow(2, attempt - 1);
+        delayMs = (classified.retryAfterMs ?? baseBackoffMs) + jitterMs;
+      }
 
       const remainingAfterErr = deadlineAt - nowFn();
       if (delayMs >= remainingAfterErr) {
@@ -649,7 +848,52 @@ export async function executeBatchWithRetry(params: {
         };
       }
 
-      await sleepFn(delayMs);
+      config.logger?.log(
+        `Groq retry scheduled: agent=${sanitizeSingleLine(agentId ?? 'default', 40)} attempt=${attempt}/${maxAttempts} errorCode=${classified.errorCode} delayMs=${delayMs} batchFiles=${batch.files.length}`
+      );
+
+      if (!signal) {
+        await sleepFn(delayMs);
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            const abortErr = new Error('Retry sleep aborted.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          void sleepFn(delayMs).then(
+            () => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              resolve();
+            },
+            (sleepErr) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              reject(sleepErr);
+            }
+          );
+        }).catch(() => undefined);
+
+        if (signal.aborted) {
+          return {
+            ok: false,
+            kind: 'aborted',
+            errorCode: 'TIMEOUT',
+            safeMessage: 'Review aborted due to supersede or shutdown.',
+          };
+        }
+      }
     }
   }
 

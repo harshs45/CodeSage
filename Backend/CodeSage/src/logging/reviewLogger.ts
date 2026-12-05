@@ -110,8 +110,12 @@ export function formatReviewLogBlock(result: ReviewResult, ctx: ReviewLogContext
     );
   }
   if (result.budget) {
+    const concurrencyNote =
+      result.budget.maxConcurrentModelCallsObserved !== undefined
+        ? `, maxConcurrentCalls=${result.budget.maxConcurrentModelCallsObserved}/${result.budget.maxConcurrentModelCallsLimit ?? '?'}`
+        : '';
     lines.push(
-      `Budget: tokens=${result.budget.tokensConsumed}/${result.budget.tokenCap} (est=${result.budget.estimatedTokensBeforeDispatch}), cost=$${result.budget.estimatedCostUsd.toFixed(4)}`
+      `Budget: tokens=${result.budget.tokensConsumed}/${result.budget.tokenCap} (est=${result.budget.estimatedTokensBeforeDispatch}), cost=$${result.budget.estimatedCostUsd.toFixed(4)}${concurrencyNote}`
     );
   }
   if (result.agentReports && result.agentReports.length > 0) {

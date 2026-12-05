@@ -20,7 +20,9 @@ function startServer(): void {
   });
 
   const groqClient = createDefaultGroqClient(config.groqApiKey);
-  const modelLimiter = createGlobalModelLimiter(config.maxConcurrentModelCalls);
+  const modelLimiter = createGlobalModelLimiter(config.maxConcurrentModelCalls, {
+    logger: console,
+  });
 
   const codeSageApp = createApp({
     config,
@@ -55,6 +57,7 @@ function startServer(): void {
             maxModelOutputTokens: config.maxModelOutputTokens,
             requestTimeoutMs: config.groqRequestTimeoutMs,
             reviewDeadlineMs: config.reviewDeadlineMs,
+            logger: console,
           },
         });
       },

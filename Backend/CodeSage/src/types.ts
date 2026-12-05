@@ -103,6 +103,8 @@ export interface ReviewBudgetReport {
   costCapUsd?: number;
   estimatedCostUsd: number;
   agentsSkippedByBudget: AgentId[];
+  maxConcurrentModelCallsObserved?: number;
+  maxConcurrentModelCallsLimit?: number;
 }
 
 export type ReviewErrorCode =

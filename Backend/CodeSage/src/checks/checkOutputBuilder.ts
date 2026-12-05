@@ -361,8 +361,12 @@ export function buildCheckOutput(
       return `- \`${report.agentId}\` (\`${version}\`): **aborted**`;
     });
     if (result.budget) {
+      const concurrencyNote =
+        result.budget.maxConcurrentModelCallsObserved !== undefined
+          ? `, max concurrent=${result.budget.maxConcurrentModelCallsObserved}/${result.budget.maxConcurrentModelCallsLimit ?? '?'}`
+          : '';
       agentLines.push(
-        `- **Budget:** consumed ${result.budget.tokensConsumed}/${result.budget.tokenCap} tokens (pre-dispatch est=${result.budget.estimatedTokensBeforeDispatch}, est. cost=\$${result.budget.estimatedCostUsd.toFixed(4)})`
+        `- **Budget:** consumed ${result.budget.tokensConsumed}/${result.budget.tokenCap} tokens (pre-dispatch est=${result.budget.estimatedTokensBeforeDispatch}, est. cost=\$${result.budget.estimatedCostUsd.toFixed(4)}${concurrencyNote})`
       );
     }
     summaryOptional.push(`### Specialist Agents\n${agentLines.join('\n')}`);
