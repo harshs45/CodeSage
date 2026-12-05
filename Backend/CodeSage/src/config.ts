@@ -13,6 +13,11 @@ export interface AppConfig {
   maxFilesPerRequest: number;
   maxRequestsPerReview: number;
   maxModelOutputTokens: number;
+  maxConcurrentModelCalls: number;
+  maxReviewTokenBudget: number;
+  maxReviewCostUsd: number;
+  modelInputCostPer1MTokens: number;
+  modelOutputCostPer1MTokens: number;
   groqRequestTimeoutMs: number;
   reviewDeadlineMs: number;
   maxConcurrentReviews: number;
@@ -49,6 +54,26 @@ function parsePositiveInt(
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < 1 || (maxValue !== undefined && parsed > maxValue)) {
     throw new Error(`Invalid configuration for ${name}: expected a positive integer${maxValue ? ` <= ${maxValue}` : ''}.`);
+  }
+  return parsed;
+}
+
+function parseFiniteNumber(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  defaultValue: number,
+  allowZero: boolean
+): number {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') {
+    return defaultValue;
+  }
+  const parsed = Number(raw);
+  const valid = Number.isFinite(parsed) && (allowZero ? parsed >= 0 : parsed > 0);
+  if (!valid) {
+    throw new Error(
+      `Invalid configuration for ${name}: expected a finite ${allowZero ? 'non-negative' : 'positive'} number.`
+    );
   }
   return parsed;
 }
@@ -117,6 +142,11 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxFilesPerRequest: parsePositiveInt(env, 'MAX_FILES_PER_REQUEST', 6),
     maxRequestsPerReview: parsePositiveInt(env, 'MAX_REQUESTS_PER_REVIEW', 12),
     maxModelOutputTokens: parsePositiveInt(env, 'MAX_MODEL_OUTPUT_TOKENS', 4096),
+    maxConcurrentModelCalls: parsePositiveInt(env, 'MAX_CONCURRENT_MODEL_CALLS', 2, 16),
+    maxReviewTokenBudget: parsePositiveInt(env, 'MAX_REVIEW_TOKEN_BUDGET', 24000),
+    maxReviewCostUsd: parseFiniteNumber(env, 'MAX_REVIEW_COST_USD', 0.25, false),
+    modelInputCostPer1MTokens: parseFiniteNumber(env, 'MODEL_INPUT_COST_PER_1M_TOKENS', 0.15, true),
+    modelOutputCostPer1MTokens: parseFiniteNumber(env, 'MODEL_OUTPUT_COST_PER_1M_TOKENS', 0.6, true),
     groqRequestTimeoutMs: parsePositiveInt(env, 'GROQ_REQUEST_TIMEOUT_MS', 60000),
     reviewDeadlineMs: parsePositiveInt(env, 'REVIEW_DEADLINE_MS', 180000),
     maxConcurrentReviews: parsePositiveInt(env, 'MAX_CONCURRENT_REVIEWS', 2),

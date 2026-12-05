@@ -1,4 +1,5 @@
 import {
+  AgentId,
   Confidence,
   FindingCategory,
   ReviewErrorCode,
@@ -15,6 +16,8 @@ const ALLOWED_CATEGORIES = new Set<FindingCategory>([
   'logic',
   'performance',
   'maintainability',
+  'database',
+  'accessibility',
 ]);
 const ALLOWED_CONFIDENCE = new Set<Confidence>(['low', 'medium', 'high']);
 const ALLOWED_FINDING_KEYS = new Set<string>([
@@ -61,6 +64,8 @@ export function validateModelResponse(params: {
   rawContent: string | null | undefined;
   finishReason: string | undefined;
   includedFiles: PreparedReviewFile[];
+  agentId?: AgentId;
+  promptVersion?: string;
 }): ValidationResult {
   if (params.finishReason === 'length') {
     return {
@@ -245,6 +250,8 @@ export function validateModelResponse(params: {
       line: item.line,
       message: sanitizeMultiLine(item.message, MAX_FINDING_TEXT_LENGTH),
       suggestion: sanitizeMultiLine(item.suggestion, MAX_FINDING_TEXT_LENGTH),
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      ...(params.promptVersion ? { promptVersion: params.promptVersion } : {}),
     };
 
     if (sanitizedFinding.line !== null && matchedFile.addedLines.has(sanitizedFinding.line)) {

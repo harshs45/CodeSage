@@ -26,6 +26,9 @@ test('loadAppConfig parses valid environment and normalizes private key newlines
   assert.equal(config.maxUserPromptCharsPerRequest, 10000);
   assert.equal(config.maxFilesPerRequest, 6);
   assert.equal(config.maxRequestsPerReview, 12);
+  assert.equal(config.maxConcurrentModelCalls, 2);
+  assert.equal(config.maxReviewTokenBudget, 24000);
+  assert.equal(config.maxReviewCostUsd, 0.25);
   assert.equal(config.maxConcurrentReviews, 2);
   assert.equal(config.shutdownGraceMs, 20000);
   assert.equal(config.checkRunEnabled, true);
@@ -101,8 +104,27 @@ test('loadAppConfig parses optional multi-request batching overrides', () => {
     MAX_USER_PROMPT_CHARS_PER_REQUEST: '8000',
     MAX_FILES_PER_REQUEST: '4',
     MAX_REQUESTS_PER_REVIEW: '15',
+    MAX_CONCURRENT_MODEL_CALLS: '2',
+    MAX_REVIEW_TOKEN_BUDGET: '30000',
+    MAX_REVIEW_COST_USD: '0.5',
+    MODEL_INPUT_COST_PER_1M_TOKENS: '0.2',
+    MODEL_OUTPUT_COST_PER_1M_TOKENS: '0.8',
   });
   assert.equal(custom.maxUserPromptCharsPerRequest, 8000);
   assert.equal(custom.maxFilesPerRequest, 4);
   assert.equal(custom.maxRequestsPerReview, 15);
+  assert.equal(custom.maxConcurrentModelCalls, 2);
+  assert.equal(custom.maxReviewTokenBudget, 30000);
+  assert.equal(custom.maxReviewCostUsd, 0.5);
+  assert.equal(custom.modelInputCostPer1MTokens, 0.2);
+  assert.equal(custom.modelOutputCostPer1MTokens, 0.8);
+
+  assert.throws(
+    () => loadAppConfig({ ...VALID_ENV, MAX_REVIEW_TOKEN_BUDGET: '0' }),
+    /MAX_REVIEW_TOKEN_BUDGET/
+  );
+  assert.throws(
+    () => loadAppConfig({ ...VALID_ENV, MAX_REVIEW_COST_USD: '-1' }),
+    /MAX_REVIEW_COST_USD/
+  );
 });

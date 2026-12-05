@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { loadAppConfig } from './config';
 import { createGitHubClients } from './github';
 import { createApp } from './app';
+import { createGlobalModelLimiter } from './reviewer/concurrencyLimiter';
 import { createDefaultGroqClient, runPullRequestReview } from './reviewer/reviewAgent';
 import { ReviewInput, ReviewResult } from './types';
 
@@ -19,6 +20,7 @@ function startServer(): void {
   });
 
   const groqClient = createDefaultGroqClient(config.groqApiKey);
+  const modelLimiter = createGlobalModelLimiter(config.maxConcurrentModelCalls);
 
   const codeSageApp = createApp({
     config,
@@ -35,6 +37,7 @@ function startServer(): void {
           hitFileListingCap: options?.hitFileListingCap,
           signal: options?.signal,
           client: groqClient,
+          modelLimiter,
           config: {
             model: config.groqModel,
             useJsonMode: config.groqUseJsonMode,
@@ -44,6 +47,11 @@ function startServer(): void {
             maxUserPromptCharsPerRequest: config.maxUserPromptCharsPerRequest,
             maxFilesPerRequest: config.maxFilesPerRequest,
             maxRequestsPerReview: config.maxRequestsPerReview,
+            maxConcurrentModelCalls: config.maxConcurrentModelCalls,
+            maxReviewTokenBudget: config.maxReviewTokenBudget,
+            maxReviewCostUsd: config.maxReviewCostUsd,
+            modelInputCostPer1MTokens: config.modelInputCostPer1MTokens,
+            modelOutputCostPer1MTokens: config.modelOutputCostPer1MTokens,
             maxModelOutputTokens: config.maxModelOutputTokens,
             requestTimeoutMs: config.groqRequestTimeoutMs,
             reviewDeadlineMs: config.reviewDeadlineMs,

@@ -109,6 +109,20 @@ export function formatReviewLogBlock(result: ReviewResult, ctx: ReviewLogContext
       `Coverage notes: ${result.coverage.reasons.map((r) => sanitizeSingleLine(r, 200)).join('; ')}`
     );
   }
+  if (result.budget) {
+    lines.push(
+      `Budget: tokens=${result.budget.tokensConsumed}/${result.budget.tokenCap} (est=${result.budget.estimatedTokensBeforeDispatch}), cost=$${result.budget.estimatedCostUsd.toFixed(4)}`
+    );
+  }
+  if (result.agentReports && result.agentReports.length > 0) {
+    const summaryAgents = result.agentReports
+      .map(
+        (r) =>
+          `${sanitizeSingleLine(r.agentId, 30)}(${sanitizeSingleLine(r.promptVersion, 40)})=${r.status}${r.status === 'failed' && r.errorCode ? `:${sanitizeSingleLine(r.errorCode, 30)}` : ''}`
+      )
+      .join(', ');
+    lines.push(`Agents: ${summaryAgents}`);
+  }
   lines.push('');
 
   for (const sev of SEVERITY_ORDER) {

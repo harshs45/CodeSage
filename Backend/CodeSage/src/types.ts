@@ -1,6 +1,20 @@
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
-export type FindingCategory = 'security' | 'bug' | 'logic' | 'performance' | 'maintainability';
+export type FindingCategory =
+  | 'security'
+  | 'bug'
+  | 'logic'
+  | 'performance'
+  | 'maintainability'
+  | 'database'
+  | 'accessibility';
 export type Confidence = 'low' | 'medium' | 'high';
+export type AgentId =
+  | 'security'
+  | 'logic-bug'
+  | 'performance'
+  | 'code-quality'
+  | 'database'
+  | 'accessibility';
 
 export interface ReviewFile {
   filename: string;
@@ -29,6 +43,8 @@ export interface ReviewFinding {
   line: number | null;
   suggestion: string;
   confidence: Confidence;
+  agentId?: AgentId;
+  promptVersion?: string;
 }
 
 export interface SkippedFile {
@@ -48,6 +64,8 @@ export interface ReviewCoverage {
   hitFileListingCap: boolean;
   batchesExecuted?: number;
   batchesPlanned?: number;
+  agentsSkippedByBudget?: number;
+  agentsFailed?: number;
   reasons: string[];
 }
 
@@ -55,6 +73,36 @@ export interface ReviewUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+}
+
+export type AgentExecutionStatus =
+  | 'succeeded'
+  | 'failed'
+  | 'budget_skipped'
+  | 'not_applicable'
+  | 'aborted';
+
+export interface AgentExecutionReport {
+  agentId: AgentId;
+  promptVersion: string;
+  status: AgentExecutionStatus;
+  filesRouted: number;
+  batchesExecuted: number;
+  batchesPlanned: number;
+  findingsCount: number;
+  estimatedTokens: number;
+  usage?: ReviewUsage;
+  errorCode?: ReviewErrorCode;
+  safeMessage?: string;
+}
+
+export interface ReviewBudgetReport {
+  tokenCap: number;
+  estimatedTokensBeforeDispatch: number;
+  tokensConsumed: number;
+  costCapUsd?: number;
+  estimatedCostUsd: number;
+  agentsSkippedByBudget: AgentId[];
 }
 
 export type ReviewErrorCode =
@@ -85,6 +133,8 @@ export type ReviewResult =
       coverage: ReviewCoverage;
       model: string;
       usage?: ReviewUsage;
+      agentReports?: AgentExecutionReport[];
+      budget?: ReviewBudgetReport;
     }
   | {
       status: 'failed';

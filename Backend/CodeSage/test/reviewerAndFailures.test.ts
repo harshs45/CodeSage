@@ -49,7 +49,7 @@ test('runPullRequestReview separates anchored and unanchored findings, strips fe
 
   const result = await runPullRequestReview(sampleInput(), {
     headSha: 'headsha123',
-    config: baseConfig(),
+    config: baseConfig({ agentIds: ['security'] }),
     client: {
       async createChatCompletion(params) {
         capturedSystemPrompt = params.messages[0].content;
@@ -163,7 +163,7 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   let authAttempts = 0;
   const authFail = await runPullRequestReview(sampleInput(), {
     headSha: 's',
-    config: baseConfig(),
+    config: baseConfig({ agentIds: ['security'] }),
     client: {
       async createChatCompletion() {
         authAttempts++;
@@ -179,7 +179,7 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   let modelAttempts = 0;
   const modelFail = await runPullRequestReview(sampleInput(), {
     headSha: 's',
-    config: baseConfig(),
+    config: baseConfig({ agentIds: ['security'] }),
     client: {
       async createChatCompletion() {
         modelAttempts++;
@@ -196,7 +196,7 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   let rateAttempts = 0;
   const rateRecover = await runPullRequestReview(sampleInput(), {
     headSha: 's',
-    config: baseConfig({ sleepFn: async (ms) => { sleptMs.push(ms); } }),
+    config: baseConfig({ agentIds: ['security'], sleepFn: async (ms) => { sleptMs.push(ms); } }),
     client: {
       async createChatCompletion() {
         rateAttempts++;
@@ -220,7 +220,7 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   let serverAttempts = 0;
   const serverFail = await runPullRequestReview(sampleInput(), {
     headSha: 's',
-    config: baseConfig(),
+    config: baseConfig({ agentIds: ['security'] }),
     client: {
       async createChatCompletion() {
         serverAttempts++;
@@ -236,7 +236,7 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   let timeoutAttempts = 0;
   const timeoutFail = await runPullRequestReview(sampleInput(), {
     headSha: 's',
-    config: baseConfig(),
+    config: baseConfig({ agentIds: ['security'] }),
     client: {
       async createChatCompletion() {
         timeoutAttempts++;
@@ -267,6 +267,7 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   const ctxRecover = await runPullRequestReview(largeFiles, {
     headSha: 's',
     config: baseConfig({
+      agentIds: ['security'],
       maxTotalCharsPerReview: 12000,
       maxUserPromptCharsPerRequest: 10000,
       maxFilesPerRequest: 6,
@@ -584,6 +585,7 @@ test('Multi-batch review covers 23 files, deduplicates findings across chunks, a
     {
       headSha: 'sha-23-files',
       config: baseConfig({
+        agentIds: ['security'],
         maxUserPromptCharsPerRequest: 5500,
         maxFilesPerRequest: 6,
         maxRequestsPerReview: 12,
@@ -680,7 +682,7 @@ test('Multi-batch handles single-file runtime 413 split, abort cancellation, and
     },
     {
       headSha: 'sha-single-413',
-      config: baseConfig({ maxUserPromptCharsPerRequest: 10000 }),
+      config: baseConfig({ agentIds: ['security'], maxUserPromptCharsPerRequest: 10000 }),
       client: {
         async createChatCompletion() {
           singleCalls++;
@@ -710,7 +712,7 @@ test('Multi-batch handles single-file runtime 413 split, abort cancellation, and
     {
       headSha: 'sha-abort',
       signal: ac.signal,
-      config: baseConfig({ maxFilesPerRequest: 1 }),
+      config: baseConfig({ agentIds: ['security'], maxFilesPerRequest: 1 }),
       client: {
         async createChatCompletion() {
           abortBatchCalls++;
@@ -730,7 +732,7 @@ test('Multi-batch handles single-file runtime 413 split, abort cancellation, and
     { owner: 'harshs45', repo: 'CodeSage-Test', pull_number: 104, title: 'Partial', files: twoSmallFiles },
     {
       headSha: 'sha-partial-batch',
-      config: baseConfig({ maxFilesPerRequest: 1 }),
+      config: baseConfig({ agentIds: ['security'], maxFilesPerRequest: 1 }),
       client: {
         async createChatCompletion(params) {
           partialCalls++;

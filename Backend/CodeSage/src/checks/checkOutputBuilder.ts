@@ -190,8 +190,9 @@ function buildAnnotationFromFinding(finding: ReviewFinding): CheckAnnotationInpu
     return null;
   }
   const safePath = sanitizeAnnotationText(finding.filename, 500);
+  const agentTag = finding.agentId ? ` [${finding.agentId}]` : '';
   const title = sanitizeAnnotationText(
-    `[${finding.severity.toUpperCase()}] ${finding.category} (confidence: ${finding.confidence})`,
+    `[${finding.severity.toUpperCase()}] ${finding.category}${agentTag} (confidence: ${finding.confidence})`,
     MAX_ANNOTATION_TITLE_LENGTH
   );
   const message = sanitizeAnnotationText(
@@ -324,7 +325,8 @@ export function buildCheckOutput(
   if (sortedAnchored.length > 0) {
     const topItems = sortedAnchored.slice(0, 15).map((f, idx) => {
       const loc = `${inlineCode(f.filename)}:${f.line ?? 'unanchored'}`;
-      return `${idx + 1}. **[${f.severity.toUpperCase()}]** [${f.category}] (confidence: ${f.confidence}) ${loc} — ${sanitizeMarkdownText(f.message, 300)}`;
+      const agentTag = f.agentId ? ` [${sanitizeMarkdownText(f.agentId, 30)}]` : '';
+      return `${idx + 1}. **[${f.severity.toUpperCase()}]** [${f.category}]${agentTag} (confidence: ${f.confidence}) ${loc} — ${sanitizeMarkdownText(f.message, 300)}`;
     });
     summaryOptional.push(`### Top Anchored Findings\n${topItems.join('\n')}`);
   }
@@ -333,11 +335,37 @@ export function buildCheckOutput(
     const sortedUnanchored = sortFindingsDeterministically(result.unanchored);
     const unanchoredItems = sortedUnanchored.map((f, idx) => {
       const lineHint = f.line !== null ? ` (reported line ${f.line}, not mapped to an added line)` : ' (not mapped to a changed line)';
-      return `${idx + 1}. **[${f.severity.toUpperCase()}]** [${f.category}] (confidence: ${f.confidence}) ${inlineCode(f.filename)}${lineHint} — ${sanitizeMarkdownText(f.message, 400)}`;
+      const agentTag = f.agentId ? ` [${sanitizeMarkdownText(f.agentId, 30)}]` : '';
+      return `${idx + 1}. **[${f.severity.toUpperCase()}]** [${f.category}]${agentTag} (confidence: ${f.confidence}) ${inlineCode(f.filename)}${lineHint} — ${sanitizeMarkdownText(f.message, 400)}`;
     });
     summaryOptional.push(
       `### Unanchored Findings (Not Mapped to a Changed Line)\n${unanchoredItems.join('\n')}`
     );
+  }
+
+  if (result.agentReports && result.agentReports.length > 0) {
+    const agentLines = result.agentReports.map((report) => {
+      const version = sanitizeMarkdownText(report.promptVersion, 40);
+      if (report.status === 'succeeded') {
+        return `- \`${report.agentId}\` (\`${version}\`): **succeeded** — ${report.findingsCount} finding(s), ${report.filesRouted} file(s), ${report.batchesExecuted} batch(es)`;
+      }
+      if (report.status === 'failed') {
+        return `- \`${report.agentId}\` (\`${version}\`): **FAILED** (${sanitizeMarkdownText(report.errorCode ?? 'ERROR', 40)}: ${sanitizeMarkdownText(report.safeMessage ?? 'Agent failed', 150)})`;
+      }
+      if (report.status === 'budget_skipped') {
+        return `- \`${report.agentId}\` (\`${version}\`): **skipped (budget)** — estimated ${report.estimatedTokens} tokens across ${report.filesRouted} file(s)`;
+      }
+      if (report.status === 'not_applicable') {
+        return `- \`${report.agentId}\` (\`${version}\`): **not applicable** — 0 relevant files`;
+      }
+      return `- \`${report.agentId}\` (\`${version}\`): **aborted**`;
+    });
+    if (result.budget) {
+      agentLines.push(
+        `- **Budget:** consumed ${result.budget.tokensConsumed}/${result.budget.tokenCap} tokens (pre-dispatch est=${result.budget.estimatedTokensBeforeDispatch}, est. cost=\$${result.budget.estimatedCostUsd.toFixed(4)})`
+      );
+    }
+    summaryOptional.push(`### Specialist Agents\n${agentLines.join('\n')}`);
   }
 
   if (result.skippedFiles.length > 0) {
@@ -367,8 +395,9 @@ export function buildCheckOutput(
     for (const f of group) {
       const isAnchored = anchoredSet.has(f) && f.line !== null;
       const locLabel = isAnchored ? `line ${f.line}` : 'unanchored';
+      const agentTag = f.agentId ? ` [${sanitizeMarkdownText(f.agentId, 30)}]` : '';
       const entry = [
-        `- **[${f.severity.toUpperCase()}]** [${f.category}] (confidence: ${f.confidence}) — ${inlineCode(f.filename)} (${locLabel})`,
+        `- **[${f.severity.toUpperCase()}]** [${f.category}]${agentTag} (confidence: ${f.confidence}) — ${inlineCode(f.filename)} (${locLabel})`,
         `  - **Explanation:** ${sanitizeMarkdownText(f.message, 1500)}`,
         `  - **Suggestion:** ${formatSuggestionMarkdown(f.suggestion)}`,
       ].join('\n');
