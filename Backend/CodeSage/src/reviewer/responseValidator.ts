@@ -117,7 +117,19 @@ export function validateModelResponse(params: {
 
   const filesByName = new Map<string, PreparedReviewFile>();
   for (const file of params.includedFiles) {
-    filesByName.set(file.filename, file);
+    const existing = filesByName.get(file.filename);
+    if (!existing) {
+      filesByName.set(file.filename, file);
+    } else {
+      const mergedAdded = new Set<number>(existing.addedLines);
+      for (const line of file.addedLines) {
+        mergedAdded.add(line);
+      }
+      filesByName.set(file.filename, {
+        ...existing,
+        addedLines: mergedAdded,
+      });
+    }
   }
 
   const anchored: ReviewFinding[] = [];

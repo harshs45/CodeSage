@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseAndAnnotatePatch, truncateAnnotatedHunksToLimit } from '../src/diff/diffParser';
-import { prepareFilesForReview } from '../src/diff/fileFilter';
+import {
+  parseAndAnnotatePatch,
+  splitAnnotatedPatchInHalf,
+  splitHunksIntoChunks,
+  truncateAnnotatedHunksToLimit,
+} from '../src/diff/diffParser';
+import { planReviewBatches, prepareFilesForReview } from '../src/diff/fileFilter';
 import { sanitizeMultiLine, sanitizeSingleLine } from '../src/sanitizer';
 import { formatResultStateLine, formatReviewLogBlock } from '../src/logging/reviewLogger';
 import { ReviewFile } from '../src/types';
@@ -215,4 +220,66 @@ test('reviewLogger uses exact shared result states for FULL zero, PARTIAL zero, 
   assert.ok(failBlock.includes('Status: FAILED'));
   assert.ok(failBlock.includes('REVIEW FAILED: Configured Groq model is unavailable.'));
   assert.ok(!failBlock.includes('Status: SUCCESS'));
+});
+
+test('splitHunksIntoChunks and planReviewBatches split oversized patches cleanly and maintain FULL coverage', () => {
+  const manyLines = Array.from({ length: 40 }, (_, i) => `+const v${i} = "${'a'.repeat(40)}";`);
+  const patch = ['@@ -0,0 +1,40 @@', ...manyLines].join('\n');
+  const parsed = parseAndAnnotatePatch(patch);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  const chunks = splitHunksIntoChunks(parsed.hunks, 600);
+  assert.ok(chunks.length >= 3);
+  const unionLines = new Set<number>();
+  for (const chunk of chunks) {
+    assert.ok(chunk.annotatedPatch.startsWith('@@ -0,0 +1,40 @@'));
+    for (const line of chunk.addedLines) {
+      assert.equal(unionLines.has(line), false);
+      unionLines.add(line);
+    }
+  }
+  assert.equal(unionLines.size, 40);
+
+  const halfSplit = splitAnnotatedPatchInHalf(parsed.annotatedPatch, parsed.addedLines);
+  assert.ok(halfSplit !== null);
+  assert.ok(halfSplit[0].annotatedPatch.length < parsed.annotatedPatch.length);
+  assert.ok(halfSplit[1].annotatedPatch.length < parsed.annotatedPatch.length);
+  assert.ok(halfSplit[1].annotatedPatch.startsWith('@@ -0,0 +1,40 @@'));
+  assert.equal(halfSplit[0].addedLines.size + halfSplit[1].addedLines.size, 40);
+
+  const reviewFiles: ReviewFile[] = Array.from({ length: 8 }, (_, idx) => ({
+    filename: `src/mod${idx}.ts`,
+    status: 'modified',
+    additions: 10,
+    deletions: 0,
+    changes: 10,
+    patch: ['@@ -0,0 +1,10 @@', ...Array.from({ length: 10 }, (__, l) => `+const x${l} = "${'b'.repeat(80)}";`)].join('\n'),
+  }));
+
+  const fullPlan = planReviewBatches(reviewFiles, {
+    maxFilesPerReview: 30,
+    maxCharsPerChunk: 3000,
+    maxUserPromptCharsPerRequest: 3500,
+    maxFilesPerRequest: 3,
+    maxRequestsPerReview: 10,
+  });
+  assert.equal(fullPlan.coverage.status, 'FULL');
+  assert.equal(fullPlan.coverage.filesReviewed, 8);
+  assert.ok(fullPlan.batches.length >= 3);
+  for (const batch of fullPlan.batches) {
+    assert.ok(batch.files.length <= 3);
+    assert.ok(batch.estimatedPromptChars <= 3500);
+  }
+
+  const cappedPlan = planReviewBatches(reviewFiles, {
+    maxFilesPerReview: 30,
+    maxCharsPerChunk: 3000,
+    maxUserPromptCharsPerRequest: 3500,
+    maxFilesPerRequest: 2,
+    maxRequestsPerReview: 2,
+  });
+  assert.equal(cappedPlan.coverage.status, 'PARTIAL');
+  assert.equal(cappedPlan.batches.length, 2);
+  assert.equal(cappedPlan.coverage.filesReviewed + cappedPlan.coverage.filesSkippedByLimits, 8);
 });

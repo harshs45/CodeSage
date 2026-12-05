@@ -9,6 +9,9 @@ export interface AppConfig {
   maxFilesPerReview: number;
   maxCharsPerPatch: number;
   maxTotalCharsPerReview: number;
+  maxUserPromptCharsPerRequest: number;
+  maxFilesPerRequest: number;
+  maxRequestsPerReview: number;
   maxModelOutputTokens: number;
   groqRequestTimeoutMs: number;
   reviewDeadlineMs: number;
@@ -110,6 +113,9 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxFilesPerReview: parsePositiveInt(env, 'MAX_FILES_PER_REVIEW', 30),
     maxCharsPerPatch: parsePositiveInt(env, 'MAX_CHARS_PER_PATCH', 12000),
     maxTotalCharsPerReview: parsePositiveInt(env, 'MAX_TOTAL_CHARS_PER_REVIEW', 60000),
+    maxUserPromptCharsPerRequest: parsePositiveInt(env, 'MAX_USER_PROMPT_CHARS_PER_REQUEST', 10000),
+    maxFilesPerRequest: parsePositiveInt(env, 'MAX_FILES_PER_REQUEST', 6),
+    maxRequestsPerReview: parsePositiveInt(env, 'MAX_REQUESTS_PER_REVIEW', 12),
     maxModelOutputTokens: parsePositiveInt(env, 'MAX_MODEL_OUTPUT_TOKENS', 4096),
     groqRequestTimeoutMs: parsePositiveInt(env, 'GROQ_REQUEST_TIMEOUT_MS', 60000),
     reviewDeadlineMs: parsePositiveInt(env, 'REVIEW_DEADLINE_MS', 180000),

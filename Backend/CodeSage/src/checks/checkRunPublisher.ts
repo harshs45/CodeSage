@@ -26,11 +26,15 @@ export interface OpenCheckRunEntry {
   deliveryId: string;
 }
 
+export type CheckRunCompletionClaim = 'claimed' | 'untracked' | 'already_completed';
+
 /**
  * Small in-memory registry of open `in_progress` Check Runs (identifiers only; no payloads or code).
  */
 export class OpenCheckRunRegistry {
   private readonly openRuns = new Map<number, OpenCheckRunEntry>();
+  private readonly completedIds = new Set<number>();
+  private readonly maxCompletedHistory = 10000;
 
   register(entry: OpenCheckRunEntry): void {
     this.openRuns.set(entry.checkRunId, entry);
@@ -40,12 +44,53 @@ export class OpenCheckRunRegistry {
     this.openRuns.delete(checkRunId);
   }
 
+  isCompleted(checkRunId: number): boolean {
+    return this.completedIds.has(checkRunId);
+  }
+
+  /**
+   * Atomically claims completion ownership for a Check Run so concurrent shutdown
+   * and normal completion paths cannot both issue `status: 'completed'` updates.
+   */
+  claimCompletion(checkRunId: number): CheckRunCompletionClaim {
+    if (this.completedIds.has(checkRunId)) {
+      return 'already_completed';
+    }
+    this.recordCompleted(checkRunId);
+    if (this.openRuns.delete(checkRunId)) {
+      return 'claimed';
+    }
+    return 'untracked';
+  }
+
+  /**
+   * Atomically drains and claims all currently open Check Runs for shutdown finalization.
+   */
+  claimAllOpen(): OpenCheckRunEntry[] {
+    const entries = Array.from(this.openRuns.values());
+    for (const entry of entries) {
+      this.openRuns.delete(entry.checkRunId);
+      this.recordCompleted(entry.checkRunId);
+    }
+    return entries;
+  }
+
   listOpen(): OpenCheckRunEntry[] {
     return Array.from(this.openRuns.values());
   }
 
   size(): number {
     return this.openRuns.size;
+  }
+
+  private recordCompleted(checkRunId: number): void {
+    this.completedIds.add(checkRunId);
+    if (this.completedIds.size > this.maxCompletedHistory) {
+      const oldest = this.completedIds.values().next().value;
+      if (oldest !== undefined) {
+        this.completedIds.delete(oldest);
+      }
+    }
   }
 }
 
@@ -456,9 +501,26 @@ export class CheckRunPublisher {
     let confirmedCount = 0;
     let partialReason: string | null = null;
 
+    if (this.registry.isCompleted(params.checkRunId)) {
+      return {
+        status: 'interrupted',
+        checkRunId: params.checkRunId,
+        postedAnnotations: 0,
+        totalAnnotations: allAnnotations.length,
+      };
+    }
+
     // 1. Send annotations in batches of <= 50 while keeping status in_progress
     if (allAnnotations.length > 0) {
       while (confirmedCount < allAnnotations.length) {
+        if (this.registry.isCompleted(params.checkRunId)) {
+          return {
+            status: 'interrupted',
+            checkRunId: params.checkRunId,
+            postedAnnotations: confirmedCount,
+            totalAnnotations: allAnnotations.length,
+          };
+        }
         if (params.signal?.aborted) {
           partialReason = 'Review was cancelled or aborted before publishing all annotations.';
           break;
@@ -505,6 +567,14 @@ export class CheckRunPublisher {
             confirmedCount += nextBatch.length;
             batchSent = true;
           } catch (err) {
+            if (this.registry.isCompleted(params.checkRunId)) {
+              return {
+                status: 'interrupted',
+                checkRunId: params.checkRunId,
+                postedAnnotations: confirmedCount,
+                totalAnnotations: allAnnotations.length,
+              };
+            }
             if (params.signal?.aborted) {
               partialReason = 'Review aborted during annotation publishing.';
               break;
@@ -574,7 +644,17 @@ export class CheckRunPublisher {
       }
     }
 
-    // 2. Final completion update WITHOUT annotations
+    // 2. Claim single-winner completion ownership before sending final update WITHOUT annotations
+    const completionClaim = this.registry.claimCompletion(params.checkRunId);
+    if (completionClaim === 'already_completed') {
+      return {
+        status: 'interrupted',
+        checkRunId: params.checkRunId,
+        postedAnnotations: confirmedCount,
+        totalAnnotations: allAnnotations.length,
+      };
+    }
+
     let finalOutput = params.output;
     if (partialReason !== null) {
       this.logger.error(
@@ -688,7 +768,7 @@ export class CheckRunPublisher {
   }
 
   async completeOpenRunsOnShutdown(reason: string): Promise<void> {
-    const openRuns = this.registry.listOpen();
+    const openRuns = this.registry.claimAllOpen();
     if (openRuns.length === 0) {
       return;
     }

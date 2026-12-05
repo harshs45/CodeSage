@@ -595,3 +595,66 @@ test('Phase 2: publishFixture script refuses to run without explicit --owner, --
   assert.notEqual(result.code, 0);
   assert.ok(result.stderr.includes('Missing required arguments'));
 });
+
+test('Phase 2: Shutdown avoids duplicate Check Run completion if an in-flight review finishes concurrently', async () => {
+  const config = createTestConfig({ checkRunEnabled: true, shutdownGraceMs: 60 });
+  const spy = createChecksSpy();
+  let releaseReview!: () => void;
+  const reviewGate = new Promise<void>((resolve) => {
+    releaseReview = resolve;
+  });
+
+  const slowUpdateClient: GitHubChecksClient = {
+    ...spy.client,
+    async updateCheckRun(params) {
+      if (params.status === 'completed' && params.output.title === 'Review interrupted by server shutdown') {
+        // Release the stuck review while shutdown's completion update is in flight
+        releaseReview();
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return spy.client.updateCheckRun(params);
+    },
+  };
+
+  const server = await startTestServer({
+    config,
+    checksClient: slowUpdateClient,
+    githubClient: {
+      async fetchPullRequestData(params) {
+        return {
+          status: 'ok',
+          headSha: params.expectedHeadSha,
+          repoId: 11,
+          headRepoIsNull: false,
+          title: 'PR',
+          files: [],
+          hitFileListingCap: false,
+        };
+      },
+    },
+    reviewer: {
+      async review(_input, headSha) {
+        await reviewGate;
+        return cleanResult(headSha);
+      },
+    },
+    logger: { log: () => {}, error: () => {} },
+  });
+
+  await sendSignedWebhook({
+    baseUrl: server.baseUrl,
+    rawBody: JSON.stringify(buildPullRequestPayload({ headSha: 'sha-shutdown-race' })),
+    secret: config.githubWebhookSecret,
+    event: 'pull_request',
+    deliveryId: 'd-shutdown-race',
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  await server.close();
+  await new Promise((r) => setTimeout(r, 40));
+
+  const completedUpdates = spy.updates.filter((u) => u.status === 'completed');
+  assert.equal(completedUpdates.length, 1);
+  assert.equal(completedUpdates[0].conclusion, 'neutral');
+  assert.equal(completedUpdates[0].title, 'Review interrupted by server shutdown');
+});

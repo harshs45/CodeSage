@@ -46,6 +46,8 @@ export interface ReviewCoverage {
   filesTruncated: number;
   unparseableFiles: number;
   hitFileListingCap: boolean;
+  batchesExecuted?: number;
+  batchesPlanned?: number;
   reasons: string[];
 }
 

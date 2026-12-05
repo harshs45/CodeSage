@@ -93,6 +93,9 @@ export function createApp(deps: AppDependencies): CodeSageApp {
     maxConcurrent: deps.config.maxConcurrentReviews,
     maxQueued: deps.config.maxQueuedReviews,
     logger,
+    onBeforeShutdownCompletion: publisher
+      ? () => publisher.completeOpenRunsOnShutdown('Server shutting down')
+      : undefined,
   });
 
   // Capture exact raw request bytes on the webhook route before any JSON parsing.
@@ -419,7 +422,10 @@ export function createApp(deps: AppDependencies): CodeSageApp {
                 maxAnnotations: deps.config.maxAnnotationsPerRun,
               });
               const publishOutcome = await finishOpenCheckRun(checkOutput, reviewResult);
-              publishOk = publishOutcome !== null && publishOutcome.status !== 'failed';
+              publishOk =
+                publishOutcome !== null &&
+                publishOutcome.status !== 'failed' &&
+                publishOutcome.status !== 'interrupted';
             }
 
             if (reviewResult.status === 'success' && publishOk) {

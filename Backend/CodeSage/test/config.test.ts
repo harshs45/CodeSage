@@ -23,6 +23,9 @@ test('loadAppConfig parses valid environment and normalizes private key newlines
   assert.equal(config.groqApiKey, 'gsk_test_key');
   assert.equal(config.groqModel, 'test-model-id');
   assert.equal(config.maxFilesPerReview, 30);
+  assert.equal(config.maxUserPromptCharsPerRequest, 10000);
+  assert.equal(config.maxFilesPerRequest, 6);
+  assert.equal(config.maxRequestsPerReview, 12);
   assert.equal(config.maxConcurrentReviews, 2);
   assert.equal(config.shutdownGraceMs, 20000);
   assert.equal(config.checkRunEnabled, true);
@@ -90,4 +93,16 @@ test('loadAppConfig trims CHECK_RUN_NAME and enforces 100-char max length', () =
     () => loadAppConfig({ ...VALID_ENV, CHECK_RUN_NAME: 'x'.repeat(101) }),
     /CHECK_RUN_NAME/
   );
+});
+
+test('loadAppConfig parses optional multi-request batching overrides', () => {
+  const custom = loadAppConfig({
+    ...VALID_ENV,
+    MAX_USER_PROMPT_CHARS_PER_REQUEST: '8000',
+    MAX_FILES_PER_REQUEST: '4',
+    MAX_REQUESTS_PER_REVIEW: '15',
+  });
+  assert.equal(custom.maxUserPromptCharsPerRequest, 8000);
+  assert.equal(custom.maxFilesPerRequest, 4);
+  assert.equal(custom.maxRequestsPerReview, 15);
 });

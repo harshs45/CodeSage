@@ -248,7 +248,7 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   assert.equal(timeoutFail.status, 'failed');
   if (timeoutFail.status === 'failed') assert.equal(timeoutFail.errorCode, 'TIMEOUT');
 
-  // 6. Context length / 413 - reduces input once and succeeds if reduced fits
+  // 6. Context length / 413 - splits batch dynamically instead of silently dropping files
   let ctxAttempts = 0;
   const largeFiles: ReviewInput = {
     owner: 'harshs45',
@@ -266,7 +266,11 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
   };
   const ctxRecover = await runPullRequestReview(largeFiles, {
     headSha: 's',
-    config: baseConfig({ maxTotalCharsPerReview: 12000 }),
+    config: baseConfig({
+      maxTotalCharsPerReview: 12000,
+      maxUserPromptCharsPerRequest: 10000,
+      maxFilesPerRequest: 6,
+    }),
     client: {
       async createChatCompletion(params) {
         ctxAttempts++;
@@ -279,10 +283,11 @@ test('Failure modes: invalid key (401), bad model (404), 429 retry, 5xx retry, t
       },
     },
   });
-  assert.equal(ctxAttempts, 2);
+  assert.equal(ctxAttempts, 4);
   assert.equal(ctxRecover.status, 'success');
   if (ctxRecover.status === 'success') {
-    assert.equal(ctxRecover.coverage.status, 'PARTIAL');
+    assert.equal(ctxRecover.coverage.status, 'FULL');
+    assert.equal(ctxRecover.coverage.filesReviewed, 10);
   }
 });
 
@@ -541,5 +546,223 @@ test('dist/server.js starts cleanly with valid test env, serves /health, and rej
       child.once('exit', () => resolve());
       setTimeout(() => resolve(), 1000);
     });
+  }
+});
+
+test('Multi-batch review covers 23 files, deduplicates findings across chunks, and aggregates usage', async () => {
+  const bigPatchLines = Array.from({ length: 40 }, (_, i) => `+const bigLine${i} = "${'k'.repeat(180)}";`);
+  const files: ReviewInput['files'] = [
+    {
+      filename: 'src/00_large.ts',
+      status: 'modified',
+      additions: 40,
+      deletions: 0,
+      changes: 40,
+      patch: ['@@ -0,0 +1,40 @@', ...bigPatchLines].join('\n'),
+    },
+    ...Array.from({ length: 22 }, (_, idx) => ({
+      filename: `src/mod${String(idx + 1).padStart(2, '0')}.ts`,
+      status: 'modified',
+      additions: 1,
+      deletions: 0,
+      changes: 1,
+      patch: `@@ -1 +1,2 @@\n const base = 1;\n+const v${idx} = "${'m'.repeat(700)}";`,
+    })),
+  ];
+
+  const promptLengths: number[] = [];
+  let callIndex = 0;
+
+  const res = await runPullRequestReview(
+    {
+      owner: 'harshs45',
+      repo: 'CodeSage-Test',
+      pull_number: 101,
+      title: '23 files PR',
+      files,
+    },
+    {
+      headSha: 'sha-23-files',
+      config: baseConfig({
+        maxUserPromptCharsPerRequest: 5500,
+        maxFilesPerRequest: 6,
+        maxRequestsPerReview: 12,
+      }),
+      client: {
+        async createChatCompletion(params) {
+          callIndex++;
+          const userPrompt = params.messages[1].content;
+          promptLengths.push(userPrompt.length);
+          assert.ok(userPrompt.length <= 5500);
+
+          const findings: Array<Record<string, unknown>> = [];
+          if (userPrompt.includes('src/00_large.ts')) {
+            // Emit duplicate unanchored finding across chunks of src/00_large.ts
+            findings.push({
+              severity: callIndex === 1 ? 'medium' : 'high',
+              category: 'maintainability',
+              filename: 'src/00_large.ts',
+              line: null,
+              message: 'Large file repeats configuration literals.',
+              suggestion: 'Extract shared constants.',
+              confidence: 'high',
+            });
+            if (userPrompt.includes('L2 + const bigLine1')) {
+              findings.push({
+                severity: 'high',
+                category: 'security',
+                filename: 'src/00_large.ts',
+                line: 2,
+                message: 'Hardcoded secret literal in diff.',
+                suggestion: 'Move secret into env var.',
+                confidence: 'high',
+              });
+            }
+          }
+          if (userPrompt.includes('src/mod22.ts')) {
+            findings.push({
+              severity: 'low',
+              category: 'bug',
+              filename: 'src/mod22.ts',
+              line: 2,
+              message: 'Missing boundary check.',
+              suggestion: 'Validate value before use.',
+              confidence: 'medium',
+            });
+          }
+
+          return {
+            finishReason: 'stop',
+            usage: { prompt_tokens: 500, completion_tokens: 40, total_tokens: 540 },
+            content: JSON.stringify({ findings }),
+          };
+        },
+      },
+    }
+  );
+
+  assert.equal(res.status, 'success');
+  if (res.status !== 'success') return;
+
+  assert.ok(promptLengths.length >= 4);
+  assert.equal(res.coverage.status, 'FULL');
+  assert.equal(res.coverage.filesReceived, 23);
+  assert.equal(res.coverage.filesReviewed, 23);
+  assert.equal(res.coverage.filesSkippedByLimits, 0);
+  // 2 distinct anchored findings (src/00_large.ts:2 and src/mod22.ts:2) + 1 deduplicated unanchored finding (upgraded to 'high')
+  assert.equal(res.findings.length, 2);
+  assert.equal(res.unanchored.length, 1);
+  assert.equal(res.unanchored[0].severity, 'high');
+  assert.equal(res.usage?.promptTokens, promptLengths.length * 500);
+  assert.equal(res.usage?.totalTokens, promptLengths.length * 540);
+});
+
+test('Multi-batch handles single-file runtime 413 split, abort cancellation, and partial batch failure safely', async () => {
+  // 1. Single oversized file hits 413 at runtime -> dynamically splits in half and succeeds
+  const lines = Array.from({ length: 12 }, (_, i) => `+const item${i} = "${'z'.repeat(120)}";`);
+  let singleCalls = 0;
+  const singleSplitRes = await runPullRequestReview(
+    {
+      owner: 'harshs45',
+      repo: 'CodeSage-Test',
+      pull_number: 102,
+      title: 'Single large',
+      files: [
+        {
+          filename: 'src/single.ts',
+          status: 'modified',
+          additions: 12,
+          deletions: 0,
+          changes: 12,
+          patch: ['@@ -0,0 +1,12 @@', ...lines].join('\n'),
+        },
+      ],
+    },
+    {
+      headSha: 'sha-single-413',
+      config: baseConfig({ maxUserPromptCharsPerRequest: 10000 }),
+      client: {
+        async createChatCompletion() {
+          singleCalls++;
+          if (singleCalls === 1) {
+            throw Object.assign(new Error('Request Entity Too Large'), { status: 413 });
+          }
+          return { finishReason: 'stop', content: '{"findings":[]}' };
+        },
+      },
+    }
+  );
+  assert.equal(singleCalls, 3);
+  assert.equal(singleSplitRes.status, 'success');
+  if (singleSplitRes.status === 'success') {
+    assert.equal(singleSplitRes.coverage.status, 'FULL');
+  }
+
+  // 2. AbortSignal cancels before batch 2
+  const ac = new AbortController();
+  const twoSmallFiles: ReviewInput['files'] = [
+    { filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: '@@ -1 +1,2 @@\n a\n+b' },
+    { filename: 'src/b.ts', status: 'modified', additions: 1, deletions: 0, changes: 1, patch: '@@ -1 +1,2 @@\n c\n+d' },
+  ];
+  let abortBatchCalls = 0;
+  const abortedRes = await runPullRequestReview(
+    { owner: 'harshs45', repo: 'CodeSage-Test', pull_number: 103, title: 'Abort', files: twoSmallFiles },
+    {
+      headSha: 'sha-abort',
+      signal: ac.signal,
+      config: baseConfig({ maxFilesPerRequest: 1 }),
+      client: {
+        async createChatCompletion() {
+          abortBatchCalls++;
+          ac.abort();
+          return { finishReason: 'stop', content: '{"findings":[]}' };
+        },
+      },
+    }
+  );
+  assert.equal(abortBatchCalls, 1);
+  assert.equal(abortedRes.status, 'failed');
+  if (abortedRes.status === 'failed') assert.equal(abortedRes.errorCode, 'TIMEOUT');
+
+  // 3. Batch 1 succeeds, batch 2 exhausts 5xx -> returns PARTIAL success preserving batch 1 coverage
+  let partialCalls = 0;
+  const partialRes = await runPullRequestReview(
+    { owner: 'harshs45', repo: 'CodeSage-Test', pull_number: 104, title: 'Partial', files: twoSmallFiles },
+    {
+      headSha: 'sha-partial-batch',
+      config: baseConfig({ maxFilesPerRequest: 1 }),
+      client: {
+        async createChatCompletion(params) {
+          partialCalls++;
+          if (params.messages[1].content.includes('src/a.ts')) {
+            return {
+              finishReason: 'stop',
+              content: JSON.stringify({
+                findings: [
+                  {
+                    severity: 'medium',
+                    category: 'bug',
+                    filename: 'src/a.ts',
+                    line: 2,
+                    message: 'Finding from batch 1.',
+                    suggestion: 'Fix batch 1.',
+                    confidence: 'high',
+                  },
+                ],
+              }),
+            };
+          }
+          throw new InternalServerError(503, {}, 'unavailable', new Headers());
+        },
+      },
+    }
+  );
+  assert.equal(partialCalls, 4); // 1 call for batch 1 + 3 retry attempts for batch 2
+  assert.equal(partialRes.status, 'success');
+  if (partialRes.status === 'success') {
+    assert.equal(partialRes.coverage.status, 'PARTIAL');
+    assert.equal(partialRes.coverage.filesReviewed, 1);
+    assert.equal(partialRes.coverage.filesSkippedByLimits, 1);
+    assert.equal(partialRes.findings.length, 1);
   }
 });

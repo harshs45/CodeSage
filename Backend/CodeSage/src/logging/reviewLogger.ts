@@ -99,6 +99,11 @@ export function formatReviewLogBlock(result: ReviewResult, ctx: ReviewLogContext
   lines.push(`Files truncated: ${result.coverage.filesTruncated}`);
   lines.push(`Unparseable files: ${result.coverage.unparseableFiles}`);
   lines.push(`Coverage: ${result.coverage.status}`);
+  if (result.coverage.batchesExecuted !== undefined) {
+    lines.push(
+      `Batches: ${result.coverage.batchesExecuted} executed (${result.coverage.batchesPlanned ?? result.coverage.batchesExecuted} planned)`
+    );
+  }
   if (result.coverage.reasons.length > 0) {
     lines.push(
       `Coverage notes: ${result.coverage.reasons.map((r) => sanitizeSingleLine(r, 200)).join('; ')}`

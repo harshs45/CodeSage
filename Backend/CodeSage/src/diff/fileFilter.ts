@@ -3,6 +3,7 @@ import { ReviewCoverage, ReviewFile, SkippedFile } from '../types';
 import {
   parseAndAnnotatePatch,
   ParsedHunk,
+  splitHunksIntoChunks,
   truncateAnnotatedHunksToLimit,
 } from './diffParser';
 
@@ -60,6 +61,8 @@ export interface PreparedReviewFile {
   annotatedPatch: string;
   addedLines: Set<number>;
   truncated: boolean;
+  chunkIndex?: number;
+  totalChunks?: number;
 }
 
 export interface PreparedReviewInput {
@@ -337,4 +340,261 @@ export function prepareFilesForReview(
       reasons,
     },
   };
+}
+
+export interface BatchPlanLimits {
+  maxFilesPerReview: number;
+  maxCharsPerChunk: number;
+  maxUserPromptCharsPerRequest: number;
+  maxFilesPerRequest: number;
+  maxRequestsPerReview: number;
+  hitFileListingCap?: boolean;
+}
+
+export interface PlannedReviewBatch {
+  files: PreparedReviewFile[];
+  estimatedPromptChars: number;
+}
+
+export interface PlannedReviewBatches {
+  batches: PlannedReviewBatch[];
+  skippedFiles: SkippedFile[];
+  coverage: ReviewCoverage;
+}
+
+const FILE_WRAPPER_OVERHEAD_CHARS = 160;
+const PROMPT_PREAMBLE_CHARS = 80;
+
+export function estimateFileBlockChars(file: PreparedReviewFile): number {
+  return Math.min(300, file.filename.length) * 2 + FILE_WRAPPER_OVERHEAD_CHARS + file.annotatedPatch.length;
+}
+
+/**
+ * Splits eligible PR diffs into sequential request batches within per-request prompt and file caps,
+ * splitting oversized files across hunk/line boundaries instead of silently skipping them.
+ */
+export function planReviewBatches(
+  files: ReviewFile[],
+  limits: BatchPlanLimits
+): PlannedReviewBatches {
+  const skippedFiles: SkippedFile[] = [];
+  const candidates: CandidateFile[] = [];
+
+  let filesExcludedByPolicy = 0;
+  let unparseableFiles = 0;
+
+  for (const file of files) {
+    const policyReason = classifyPolicyExclusion(file);
+    if (policyReason !== null) {
+      filesExcludedByPolicy++;
+      skippedFiles.push({
+        filename: file.filename,
+        stage: 'policy',
+        reason: policyReason,
+      });
+      continue;
+    }
+
+    const parsed = parseAndAnnotatePatch(file.patch ?? '');
+    if (!parsed.ok) {
+      unparseableFiles++;
+      skippedFiles.push({
+        filename: file.filename,
+        stage: 'unparseable',
+        reason: parsed.reason,
+      });
+      continue;
+    }
+
+    candidates.push({
+      file,
+      tier: getFileTier(file.filename),
+      hunks: parsed.hunks,
+      fullAnnotatedLength: parsed.annotatedPatch.length,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.tier !== b.tier) {
+      return a.tier - b.tier;
+    }
+    return a.file.filename.localeCompare(b.file.filename, 'en');
+  });
+
+  const maxFiles = Math.max(0, limits.maxFilesPerReview);
+  const eligibleCandidates = candidates.slice(0, maxFiles);
+  const overFileLimit = candidates.slice(maxFiles);
+
+  let filesSkippedByLimits = 0;
+  for (const dropped of overFileLimit) {
+    filesSkippedByLimits++;
+    skippedFiles.push({
+      filename: dropped.file.filename,
+      stage: 'limit',
+      reason: `exceeded max files per review (${limits.maxFilesPerReview})`,
+    });
+  }
+
+  const safePromptBudget = Math.max(800, limits.maxUserPromptCharsPerRequest);
+  const maxChunkPatchBudget = Math.max(
+    500,
+    Math.min(limits.maxCharsPerChunk, safePromptBudget - FILE_WRAPPER_OVERHEAD_CHARS - 200)
+  );
+
+  const allChunks: PreparedReviewFile[] = [];
+  const truncatedLineFiles = new Set<string>();
+
+  for (const candidate of eligibleCandidates) {
+    const chunks = splitHunksIntoChunks(candidate.hunks, maxChunkPatchBudget);
+    const hasLineTruncation = chunks.some((c) => Boolean(c.hasTruncatedLine));
+    if (hasLineTruncation) {
+      truncatedLineFiles.add(candidate.file.filename);
+    }
+
+    chunks.forEach((chunk, idx) => {
+      allChunks.push({
+        filename: candidate.file.filename,
+        status: candidate.file.status,
+        tier: candidate.tier,
+        annotatedPatch: chunk.annotatedPatch,
+        addedLines: chunk.addedLines,
+        truncated: Boolean(chunk.hasTruncatedLine),
+        chunkIndex: idx + 1,
+        totalChunks: chunks.length,
+      });
+    });
+  }
+
+  const maxFilesPerReq = Math.max(1, limits.maxFilesPerRequest);
+  const allBatches: PlannedReviewBatch[] = [];
+  let currentFiles: PreparedReviewFile[] = [];
+  let currentChars = PROMPT_PREAMBLE_CHARS;
+
+  for (const chunk of allChunks) {
+    const chunkCost = estimateFileBlockChars(chunk);
+    const exceedsChars =
+      currentFiles.length > 0 && currentChars + 2 + chunkCost > safePromptBudget;
+    const exceedsFiles = currentFiles.length >= maxFilesPerReq;
+
+    if (exceedsChars || exceedsFiles) {
+      allBatches.push({
+        files: currentFiles,
+        estimatedPromptChars: currentChars,
+      });
+      currentFiles = [];
+      currentChars = PROMPT_PREAMBLE_CHARS;
+    }
+
+    currentFiles.push(chunk);
+    currentChars += (currentFiles.length > 1 ? 2 : 0) + chunkCost;
+  }
+
+  if (currentFiles.length > 0) {
+    allBatches.push({
+      files: currentFiles,
+      estimatedPromptChars: currentChars,
+    });
+  }
+
+  const maxBatches = Math.max(1, limits.maxRequestsPerReview);
+  const includedBatches = allBatches.slice(0, maxBatches);
+  const overflowBatches = allBatches.slice(maxBatches);
+
+  const includedChunkCounts = new Map<string, number>();
+  for (const batch of includedBatches) {
+    for (const f of batch.files) {
+      includedChunkCounts.set(f.filename, (includedChunkCounts.get(f.filename) ?? 0) + 1);
+    }
+  }
+
+  const droppedChunkFiles = new Set<string>();
+  for (const batch of overflowBatches) {
+    for (const f of batch.files) {
+      droppedChunkFiles.add(f.filename);
+    }
+  }
+
+  const truncatedFilesSet = new Set<string>(truncatedLineFiles);
+  for (const fname of truncatedLineFiles) {
+    skippedFiles.push({
+      filename: fname,
+      stage: 'limit',
+      reason: 'oversized single diff line was truncated to fit batch request limit',
+    });
+  }
+
+  for (const fname of droppedChunkFiles) {
+    const includedCount = includedChunkCounts.get(fname) ?? 0;
+    if (includedCount > 0) {
+      truncatedFilesSet.add(fname);
+      skippedFiles.push({
+        filename: fname,
+        stage: 'limit',
+        reason: `remaining chunks skipped after max requests per review (${maxBatches})`,
+      });
+      for (const batch of includedBatches) {
+        for (const f of batch.files) {
+          if (f.filename === fname) {
+            f.truncated = true;
+          }
+        }
+      }
+    } else {
+      truncatedFilesSet.delete(fname);
+      filesSkippedByLimits++;
+      skippedFiles.push({
+        filename: fname,
+        stage: 'limit',
+        reason: `exceeded max requests per review (${maxBatches})`,
+      });
+    }
+  }
+
+  const filesTruncated = truncatedFilesSet.size;
+  const hitFileListingCap = Boolean(limits.hitFileListingCap);
+  const reasons: string[] = [];
+  if (hitFileListingCap) {
+    reasons.push('GitHub changed-files listing reached the 3,000-file cap');
+  }
+  if (filesSkippedByLimits > 0) {
+    reasons.push(`${filesSkippedByLimits} reviewable file(s) skipped due to input limits`);
+  }
+  if (filesTruncated > 0) {
+    reasons.push(`${filesTruncated} file(s) partially reviewed due to request budget or line cap`);
+  }
+  if (unparseableFiles > 0) {
+    reasons.push(`${unparseableFiles} file(s) had unparseable patches`);
+  }
+
+  const isPartial =
+    hitFileListingCap ||
+    filesSkippedByLimits > 0 ||
+    filesTruncated > 0 ||
+    unparseableFiles > 0;
+
+  return {
+    batches: includedBatches,
+    skippedFiles,
+    coverage: {
+      status: isPartial ? 'PARTIAL' : 'FULL',
+      filesReceived: files.length,
+      filesReviewed: includedChunkFilesCount(includedChunkCounts),
+      filesExcludedByPolicy,
+      filesSkippedByLimits,
+      filesTruncated,
+      unparseableFiles,
+      hitFileListingCap,
+      batchesPlanned: allBatches.length,
+      batchesExecuted: includedBatches.length,
+      reasons,
+    },
+  };
+}
+
+function includedChunkFilesCount(map: Map<string, number>): number {
+  let count = 0;
+  for (const n of map.values()) {
+    if (n > 0) count++;
+  }
+  return count;
 }

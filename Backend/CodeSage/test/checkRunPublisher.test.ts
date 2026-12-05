@@ -456,3 +456,130 @@ test('CheckRunPublisher handles 403 permission denied, 422 fork SHA rejection, 4
   assert.equal(last.status, 'completed');
   assert.equal(last.conclusion, 'neutral');
 });
+
+test('CheckRunPublisher avoids duplicate completion when completeCheckRun and completeOpenRunsOnShutdown race', async () => {
+  const registry = new OpenCheckRunRegistry();
+  const mock = createMockChecksClient();
+  let releaseFinalUpdate!: () => void;
+  let finalUpdateGate = new Promise<void>((resolve) => {
+    releaseFinalUpdate = resolve;
+  });
+
+  const racingClient: GitHubChecksClient = {
+    ...mock.client,
+    async updateCheckRun(params) {
+      if (params.status === 'completed') {
+        await finalUpdateGate;
+      }
+      return mock.client.updateCheckRun(params);
+    },
+  };
+
+  const publisher = new CheckRunPublisher({
+    checksClient: racingClient,
+    registry,
+    config: {
+      appId: '4737427',
+      checkRunName: 'CodeSage Review',
+      requestTimeoutMs: 5000,
+      publishBudgetMs: 15000,
+    },
+    logger: { log: () => {}, error: () => {} },
+  });
+
+  const start = await publisher.prepareAndStartCheckRun({
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    repoId: 10,
+    pullNumber: 1,
+    headSha: 'abc123456789',
+    deliveryId: 'd-race-1',
+    isFork: false,
+  });
+  if (start.status !== 'created') throw new Error('Expected created');
+
+  const result = makeResult(0);
+  const ctx = { headSha: 'abc123456789', model: 'm', durationMs: 500 };
+
+  // Normal completion wins claim and enters in-flight completed update; shutdown must not double-complete
+  const completionPromise = publisher.completeCheckRun({
+    checkRunId: start.checkRunId,
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    deliveryId: 'd-race-1',
+    output: buildCheckOutput(result, ctx),
+    reviewResult: result,
+    outputContext: ctx,
+  });
+  await publisher.completeOpenRunsOnShutdown('Server shutting down');
+  releaseFinalUpdate();
+
+  const outcome = await completionPromise;
+  assert.equal(outcome.status, 'published');
+  assert.equal(mock.updateCalls.filter((u) => u.status === 'completed').length, 1);
+
+  // Reverse race: shutdown claims open run first, concurrent completeCheckRun returns interrupted without updating
+  const registry2 = new OpenCheckRunRegistry();
+  const mock2 = createMockChecksClient();
+  let releaseSecondUpdate!: () => void;
+  const secondUpdateGate = new Promise<void>((resolve) => {
+    releaseSecondUpdate = resolve;
+  });
+
+  const racingClient2: GitHubChecksClient = {
+    ...mock2.client,
+    async updateCheckRun(params) {
+      if (params.status === 'completed') {
+        await secondUpdateGate;
+      }
+      return mock2.client.updateCheckRun(params);
+    },
+  };
+
+  const publisher2 = new CheckRunPublisher({
+    checksClient: racingClient2,
+    registry: registry2,
+    config: {
+      appId: '4737427',
+      checkRunName: 'CodeSage Review',
+      requestTimeoutMs: 5000,
+      publishBudgetMs: 15000,
+    },
+    logger: { log: () => {}, error: () => {} },
+  });
+
+  const start2 = await publisher2.prepareAndStartCheckRun({
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    repoId: 10,
+    pullNumber: 2,
+    headSha: 'def123456789',
+    deliveryId: 'd-race-2',
+    isFork: false,
+  });
+  if (start2.status !== 'created') throw new Error('Expected created');
+
+  const shutdownPromise = publisher2.completeOpenRunsOnShutdown('Server shutting down');
+  const lateCompletion = await publisher2.completeCheckRun({
+    checkRunId: start2.checkRunId,
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    deliveryId: 'd-race-2',
+    output: buildCheckOutput(result, ctx),
+    reviewResult: result,
+    outputContext: ctx,
+  });
+  releaseSecondUpdate();
+  await shutdownPromise;
+
+  assert.equal(lateCompletion.status, 'interrupted');
+  const completedForRun2 = mock2.updateCalls.filter(
+    (u) => u.checkRunId === start2.checkRunId && u.status === 'completed'
+  );
+  assert.equal(completedForRun2.length, 1);
+  assert.equal(completedForRun2[0].conclusion, 'neutral');
+});
