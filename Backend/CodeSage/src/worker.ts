@@ -365,9 +365,18 @@ async function runCli(): Promise<void> {
   }
 
   const runtime = await createReviewWorkerRuntime({ config });
+  console.log('================ CODESAGE HYBRID WORKER ================');
   console.log(
-    `CodeSage worker started (queue=${config.redis.queueName}, redis=${redactRedisUrl(config.redis.redisUrl)}, model=${config.groqModel}, workerConcurrency=${config.workerConcurrency}, modelCallsLimit=${config.maxConcurrentModelCalls}, deadlineMs=${config.reviewDeadlineMs}, drainDelaySec=${config.workerDrainDelaySec}, stalledIntervalMs=${config.workerStalledIntervalMs}, shutdownGraceMs=${config.workerShutdownGraceMs}).`
+    `Runtime: node=${process.version} appId=${config.githubAppId} queue=${config.redis.queueName} prefix=${config.redis.queuePrefix ?? 'bull'}`
   );
+  console.log(`Redis: ${redactRedisUrl(config.redis.redisUrl)}`);
+  console.log(
+    `Limits: workerConcurrency=${config.workerConcurrency} queueGlobalConcurrency=${config.queueGlobalConcurrency} maxModelCalls=${config.maxConcurrentModelCalls} reviewTokenBudget=${config.maxReviewTokenBudget} groqTpm=${config.groqTpmLimit ?? 'unset'} groqRpm=${config.groqRpmLimit ?? 'unset'}`
+  );
+  console.log(
+    `Timing: model=${config.groqModel} reviewDeadlineMs=${config.reviewDeadlineMs} lockDurationMs=${config.workerLockDurationMs} stalledIntervalMs=${config.workerStalledIntervalMs} drainDelaySec=${config.workerDrainDelaySec} jobMaxAgeMs=${config.jobMaxAgeMs} shutdownGraceMs=${config.workerShutdownGraceMs}`
+  );
+  console.log('========================================================');
 
   wireWorkerSignalHandlers(process, async (sig) => {
     console.log(`Worker received ${sig}, initiating Windows-aware graceful shutdown (<8s budget)...`);
