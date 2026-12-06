@@ -318,6 +318,10 @@ export function createApp(deps: AppDependencies): CodeSageApp {
               return;
             }
 
+            if (fetchResult.status === 'closed_pr') {
+              return;
+            }
+
             if (fetchResult.status === 'failed') {
               const failedResult: ReviewResult = {
                 status: 'failed',
