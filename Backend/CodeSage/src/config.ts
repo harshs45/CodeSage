@@ -1,3 +1,22 @@
+export const DEFAULT_LOCAL_REDIS_URL = 'redis://127.0.0.1:6379';
+export const DEFAULT_QUEUE_NAME = 'codesage-reviews';
+export const DEFAULT_ENQUEUE_TIMEOUT_MS = 3000;
+export const DEFAULT_COMPLETED_JOB_RETENTION_SEC = 2 * 60 * 60;
+export const DEFAULT_COMPLETED_JOB_MAX_COUNT = 200;
+export const DEFAULT_FAILED_JOB_RETENTION_SEC = 3 * 24 * 60 * 60;
+export const DEFAULT_FAILED_JOB_MAX_COUNT = 200;
+
+export interface RedisQueueConfig {
+  redisUrl: string;
+  queueName: string;
+  queuePrefix?: string;
+  enqueueTimeoutMs: number;
+  completedJobRetentionSec: number;
+  completedJobMaxCount: number;
+  failedJobRetentionSec: number;
+  failedJobMaxCount: number;
+}
+
 export interface AppConfig {
   port: number;
   githubWebhookSecret: string;
@@ -159,5 +178,96 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxAnnotationsPerRun: parsePositiveInt(env, 'MAX_ANNOTATIONS_PER_RUN', 200),
     checkRunRequestTimeoutMs: parsePositiveInt(env, 'CHECK_RUN_REQUEST_TIMEOUT_MS', 15000),
     checkRunPublishBudgetMs: parsePositiveInt(env, 'CHECK_RUN_PUBLISH_BUDGET_MS', 45000),
+  };
+}
+
+function parseSafeRedisIdentifier(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  defaultValue: string | undefined,
+  maxLength: number
+): string | undefined {
+  const raw = env[name];
+  const value = raw !== undefined && raw.trim() !== '' ? raw.trim() : defaultValue;
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value.length > maxLength) {
+    throw new Error(`Invalid configuration for ${name}: max length is ${maxLength} characters.`);
+  }
+  if (value.includes(':') || !/^[a-zA-Z0-9._-]+$/.test(value)) {
+    throw new Error(
+      `Invalid configuration for ${name}: expected [a-zA-Z0-9._-] without colons.`
+    );
+  }
+  return value;
+}
+
+/**
+ * Loads process-aware Redis and BullMQ queue settings without modifying or breaking
+ * existing Phase 1-3 in-process startup. Never includes credentials in errors.
+ */
+export function loadRedisQueueConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { requireRedisUrl?: boolean; defaultRedisUrl?: string } = {}
+): RedisQueueConfig {
+  const isProduction = env.NODE_ENV?.trim().toLowerCase() === 'production';
+  const rawUrl = env.REDIS_URL?.trim();
+
+  let redisUrl: string;
+  if (rawUrl && rawUrl.length > 0) {
+    redisUrl = rawUrl;
+  } else if (options.requireRedisUrl || isProduction) {
+    throw new Error('Missing required environment variable: REDIS_URL');
+  } else {
+    redisUrl = options.defaultRedisUrl ?? DEFAULT_LOCAL_REDIS_URL;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(redisUrl);
+  } catch {
+    throw new Error(
+      'Invalid configuration for REDIS_URL: expected a valid redis:// or rediss:// URL.'
+    );
+  }
+
+  if (
+    (parsedUrl.protocol !== 'redis:' && parsedUrl.protocol !== 'rediss:') ||
+    !parsedUrl.hostname
+  ) {
+    throw new Error(
+      'Invalid configuration for REDIS_URL: protocol must be redis:// or rediss:// with a non-empty host.'
+    );
+  }
+
+  const queueName = parseSafeRedisIdentifier(env, 'QUEUE_NAME', DEFAULT_QUEUE_NAME, 80)!;
+  const queuePrefix = parseSafeRedisIdentifier(env, 'QUEUE_PREFIX', undefined, 60);
+
+  return {
+    redisUrl,
+    queueName,
+    ...(queuePrefix !== undefined ? { queuePrefix } : {}),
+    enqueueTimeoutMs: parsePositiveInt(env, 'ENQUEUE_TIMEOUT_MS', DEFAULT_ENQUEUE_TIMEOUT_MS, 9000),
+    completedJobRetentionSec: parsePositiveInt(
+      env,
+      'COMPLETED_JOB_RETENTION_SEC',
+      DEFAULT_COMPLETED_JOB_RETENTION_SEC
+    ),
+    completedJobMaxCount: parsePositiveInt(
+      env,
+      'COMPLETED_JOB_MAX_COUNT',
+      DEFAULT_COMPLETED_JOB_MAX_COUNT
+    ),
+    failedJobRetentionSec: parsePositiveInt(
+      env,
+      'FAILED_JOB_RETENTION_SEC',
+      DEFAULT_FAILED_JOB_RETENTION_SEC
+    ),
+    failedJobMaxCount: parsePositiveInt(
+      env,
+      'FAILED_JOB_MAX_COUNT',
+      DEFAULT_FAILED_JOB_MAX_COUNT
+    ),
   };
 }

@@ -11,6 +11,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "verify:groq": "npm run build && node dist/scripts/verifyGroq.js",
+    "verify:redis": "npm run build && node dist/scripts/verifyRedis.js",
     "publish:fixture": "npm run build && node dist/scripts/publishFixture.js",
     "eval:corpus": "npm run build && node dist/scripts/runEvalCorpus.js",
     "replay": "tsc -p tsconfig.test.json && node .test-dist/test/replayWebhook.js",
