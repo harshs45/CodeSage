@@ -23,8 +23,8 @@ import {
   ReviewUsage,
 } from '../types';
 import {
-  GlobalModelConcurrencyLimiter,
   MAX_RATE_LIMIT_COOLDOWN_MS,
+  ModelConcurrencyLimiter,
 } from './concurrencyLimiter';
 import { validateModelResponse } from './responseValidator';
 
@@ -504,6 +504,30 @@ export interface CallReservation {
   committedCostUsd: number;
 }
 
+export interface DistributedBudgetReservation {
+  reservationId: string;
+  committedPromptTokens: number;
+  committedCompletionTokens: number;
+}
+
+export interface DistributedTokenBudget {
+  reserveForCall: (params: {
+    estimatedPromptTokens: number;
+    desiredCompletionTokens: number;
+    minCompletionTokens: number;
+    deadlineAt?: number;
+    signal?: AbortSignal;
+    nowFn?: () => number;
+  }) => Promise<DistributedBudgetReservation | null>;
+  settleReservation: (
+    reservationId: string,
+    actualPromptTokens: number,
+    actualCompletionTokens: number
+  ) => Promise<boolean>;
+  releaseReservation: (reservationId: string) => Promise<boolean>;
+  notifyRateLimit?: (cooldownMs: number, source?: string) => void | Promise<void>;
+}
+
 export interface BatchChargeTracker {
   canAffordCall: (
     agentId: AgentId | undefined,
@@ -555,8 +579,9 @@ export async function executeBatchWithRetry(params: {
   promptVersion?: string;
   config: BaseExecutionConfig;
   client: GroqCompletionClient;
-  limiter?: GlobalModelConcurrencyLimiter;
+  limiter?: ModelConcurrencyLimiter;
   budgetTracker?: BatchChargeTracker;
+  accountBudget?: DistributedTokenBudget;
   deadlineAt: number;
   maxAttempts: number;
   nowFn: () => number;
@@ -574,6 +599,7 @@ export async function executeBatchWithRetry(params: {
     client,
     limiter,
     budgetTracker,
+    accountBudget,
     deadlineAt,
     maxAttempts,
     nowFn,
@@ -650,6 +676,49 @@ export async function executeBatchWithRetry(params: {
       }
     }
 
+    let accountReservation: DistributedBudgetReservation | null = null;
+    if (accountBudget) {
+      try {
+        accountReservation = await accountBudget.reserveForCall({
+          estimatedPromptTokens: estPromptTokens,
+          desiredCompletionTokens: committedCompletionTokens,
+          minCompletionTokens,
+          deadlineAt,
+          signal,
+          nowFn,
+        });
+      } catch (reserveErr) {
+        if (commitmentId !== null && budgetTracker?.cancelCommitment) {
+          budgetTracker.cancelCommitment(commitmentId);
+        }
+        if (signal?.aborted) {
+          return {
+            ok: false,
+            kind: 'aborted',
+            errorCode: 'TIMEOUT',
+            safeMessage: 'Review aborted due to supersede or shutdown.',
+          };
+        }
+        throw reserveErr;
+      }
+
+      if (!accountReservation) {
+        if (commitmentId !== null && budgetTracker?.cancelCommitment) {
+          budgetTracker.cancelCommitment(commitmentId);
+        }
+        return {
+          ok: false,
+          kind: 'batch_failed',
+          errorCode: 'RATE_LIMITED',
+          safeMessage: 'Shared Groq account TPM/RPM limit or review deadline exceeded before dispatch.',
+        };
+      }
+      committedCompletionTokens = Math.min(
+        committedCompletionTokens,
+        accountReservation.committedCompletionTokens
+      );
+    }
+
     // Wait controller only aborts on external supersede/shutdown or overall review deadline —
     // NOT per-request HTTP timeout (which starts only once the HTTP call is dispatched).
     const waitController = new AbortController();
@@ -663,6 +732,8 @@ export async function executeBatchWithRetry(params: {
     let callCompleted = false;
     let httpTimer: NodeJS.Timeout | undefined;
     let onWaitAbortForHttp: (() => void) | undefined;
+    let onLeaseAbortForHttp: (() => void) | undefined;
+    let activeLeaseSignal: AbortSignal | undefined;
     let httpController: AbortController | undefined;
 
     try {
@@ -680,14 +751,14 @@ export async function executeBatchWithRetry(params: {
         completionParams.response_format = { type: 'json_object' };
       }
 
-      const invoke = async () => {
+      const invoke = async (leaseSignal?: AbortSignal) => {
         const remainingAfterWaitMs = deadlineAt - nowFn();
         if (remainingAfterWaitMs <= 0) {
           const dlErr = new Error('Overall PR review deadline exceeded before model call.');
           dlErr.name = 'AbortError';
           throw dlErr;
         }
-        if (signal?.aborted || waitController.signal.aborted) {
+        if (signal?.aborted || waitController.signal.aborted || leaseSignal?.aborted) {
           const abErr = new Error('Model call aborted before HTTP dispatch.');
           abErr.name = 'AbortError';
           throw abErr;
@@ -697,6 +768,11 @@ export async function executeBatchWithRetry(params: {
         httpController = new AbortController();
         onWaitAbortForHttp = () => httpController!.abort();
         waitController.signal.addEventListener('abort', onWaitAbortForHttp, { once: true });
+        if (leaseSignal) {
+          activeLeaseSignal = leaseSignal;
+          onLeaseAbortForHttp = () => httpController!.abort();
+          leaseSignal.addEventListener('abort', onLeaseAbortForHttp, { once: true });
+        }
         httpTimer = setTimeout(() => httpController!.abort(), effectiveHttpTimeoutMs);
 
         httpDispatched = true;
@@ -720,17 +796,28 @@ export async function executeBatchWithRetry(params: {
       if (onWaitAbortForHttp) {
         waitController.signal.removeEventListener('abort', onWaitAbortForHttp);
       }
+      if (activeLeaseSignal && onLeaseAbortForHttp) {
+        activeLeaseSignal.removeEventListener('abort', onLeaseAbortForHttp);
+      }
+
+      const usedPrompt = response.usage?.prompt_tokens ?? estPromptTokens;
+      const usedCompletion =
+        response.usage?.completion_tokens ??
+        (response.content ? Math.ceil(response.content.length / 4) : 0);
 
       if (budgetTracker) {
-        const usedPrompt = response.usage?.prompt_tokens ?? estPromptTokens;
-        const usedCompletion =
-          response.usage?.completion_tokens ??
-          (response.content ? Math.ceil(response.content.length / 4) : 0);
         if (commitmentId !== null && budgetTracker.settleCommitment) {
           budgetTracker.settleCommitment(commitmentId, usedPrompt, usedCompletion);
         } else {
           budgetTracker.recordAttempt(agentId, usedPrompt, usedCompletion);
         }
+      }
+      if (accountReservation && accountBudget) {
+        await accountBudget.settleReservation(
+          accountReservation.reservationId,
+          usedPrompt,
+          usedCompletion
+        );
       }
 
       const validation = validateModelResponse({
@@ -775,10 +862,16 @@ export async function executeBatchWithRetry(params: {
       if (onWaitAbortForHttp) {
         waitController.signal.removeEventListener('abort', onWaitAbortForHttp);
       }
+      if (activeLeaseSignal && onLeaseAbortForHttp) {
+        activeLeaseSignal.removeEventListener('abort', onLeaseAbortForHttp);
+      }
 
       if (signal?.aborted) {
         if (commitmentId !== null && budgetTracker?.cancelCommitment) {
           budgetTracker.cancelCommitment(commitmentId);
+        }
+        if (accountReservation && accountBudget) {
+          await accountBudget.releaseReservation(accountReservation.reservationId).catch(() => {});
         }
         return {
           ok: false,
@@ -789,17 +882,27 @@ export async function executeBatchWithRetry(params: {
       }
 
       const classified = classifyGroqError(err, nowFn);
-      if (!callCompleted && budgetTracker) {
+      if (!callCompleted) {
         if (!httpDispatched || classified.errorCode === 'RATE_LIMITED') {
           // Never charge tokens for pre-dispatch aborts/timeouts or rejected 429 responses.
-          if (commitmentId !== null && budgetTracker.cancelCommitment) {
+          if (commitmentId !== null && budgetTracker?.cancelCommitment) {
             budgetTracker.cancelCommitment(commitmentId);
           }
+          if (accountReservation && accountBudget) {
+            await accountBudget.releaseReservation(accountReservation.reservationId).catch(() => {});
+          }
         } else {
-          if (commitmentId !== null && budgetTracker.settleCommitment) {
-            budgetTracker.settleCommitment(commitmentId, estPromptTokens, 0);
-          } else {
-            budgetTracker.recordAttempt(agentId, estPromptTokens, 0);
+          if (budgetTracker) {
+            if (commitmentId !== null && budgetTracker.settleCommitment) {
+              budgetTracker.settleCommitment(commitmentId, estPromptTokens, 0);
+            } else {
+              budgetTracker.recordAttempt(agentId, estPromptTokens, 0);
+            }
+          }
+          if (accountReservation && accountBudget) {
+            await accountBudget
+              .settleReservation(accountReservation.reservationId, estPromptTokens, 0)
+              .catch(() => {});
           }
         }
       }
@@ -869,7 +972,8 @@ export async function executeBatchWithRetry(params: {
       }
 
       if (classified.errorCode === 'RATE_LIMITED' && delayMs > 0) {
-        limiter?.notifyRateLimit(delayMs, agentId);
+        await limiter?.notifyRateLimit(delayMs, agentId);
+        await accountBudget?.notifyRateLimit?.(delayMs, agentId);
       }
 
       config.logger?.log(

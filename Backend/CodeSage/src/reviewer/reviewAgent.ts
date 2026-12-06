@@ -17,6 +17,7 @@ import {
   classifyGroqError,
   createDefaultGroqClient,
   defaultSleep,
+  DistributedTokenBudget,
   executeBatchWithRetry,
   GroqCompletionClient,
   splitBatchOnContextLimit,
@@ -28,7 +29,7 @@ import {
 } from './budgetPlanner';
 import {
   createGlobalModelLimiter,
-  GlobalModelConcurrencyLimiter,
+  ModelConcurrencyLimiter,
 } from './concurrencyLimiter';
 import { routeFilesForAgent } from './fileRouter';
 import { MAX_UNANCHORED_FINDINGS } from './responseValidator';
@@ -159,8 +160,9 @@ async function runSingleSpecialistAgent(params: {
   entry: AgentPlanEntry;
   config: ReviewAgentConfig;
   client: GroqCompletionClient;
-  limiter: GlobalModelConcurrencyLimiter;
+  limiter: ModelConcurrencyLimiter;
   budgetTracker: ReviewBudgetTracker;
+  accountBudget?: DistributedTokenBudget;
   estimatedTokens: number;
   deadlineAt: number;
   maxAttempts: number;
@@ -170,7 +172,7 @@ async function runSingleSpecialistAgent(params: {
   signal?: AbortSignal;
   onActiveObserved?: (activeCount: number) => void;
 }): Promise<SingleAgentExecutionResult> {
-  const { entry, config, client, limiter, budgetTracker, estimatedTokens, deadlineAt, maxAttempts, nowFn, sleepFn, randomFn, signal, onActiveObserved } =
+  const { entry, config, client, limiter, budgetTracker, accountBudget, estimatedTokens, deadlineAt, maxAttempts, nowFn, sleepFn, randomFn, signal, onActiveObserved } =
     params;
 
   const pendingBatches = [...entry.routedBatchPlan.batches];
@@ -204,6 +206,7 @@ async function runSingleSpecialistAgent(params: {
         client,
         limiter,
         budgetTracker,
+        accountBudget,
         deadlineAt,
         maxAttempts,
         nowFn,
@@ -408,7 +411,8 @@ export async function runPullRequestReview(
     client: GroqCompletionClient;
     hitFileListingCap?: boolean;
     signal?: AbortSignal;
-    modelLimiter?: GlobalModelConcurrencyLimiter;
+    modelLimiter?: ModelConcurrencyLimiter;
+    accountBudget?: DistributedTokenBudget;
   }
 ): Promise<ReviewResult> {
   const nowFn = options.config.nowFn ?? (() => Date.now());
@@ -601,6 +605,7 @@ export async function runPullRequestReview(
         client: options.client,
         limiter,
         budgetTracker,
+        accountBudget: options.accountBudget,
         estimatedTokens: estTokens,
         deadlineAt,
         maxAttempts,

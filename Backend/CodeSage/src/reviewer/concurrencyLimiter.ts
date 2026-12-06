@@ -67,12 +67,24 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export interface ModelConcurrencyLimiter {
+  getMaxConcurrent(): number;
+  getCooldownRemainingMs(): number | Promise<number>;
+  notifyRateLimit(cooldownMs: number, source?: string): void | Promise<void>;
+  runWithLimit<T>(
+    fn: (leaseSignal?: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+    onActiveObserved?: (activeCount: number) => void
+  ): Promise<T>;
+  getPeakObserved?(): number;
+}
+
 /**
  * Bounded process-wide semaphore ensuring total concurrent Groq model calls stay within
  * the configured global limit across all concurrent PR reviews and specialist agents,
  * with shared rate-limit cooldown coordination and peak concurrency telemetry.
  */
-export class GlobalModelConcurrencyLimiter {
+export class GlobalModelConcurrencyLimiter implements ModelConcurrencyLimiter {
   private readonly maxConcurrent: number;
   private readonly nowFn: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
