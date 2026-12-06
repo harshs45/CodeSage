@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
-import { CheckRunPublisher, OpenCheckRunRegistry } from './checks/checkRunPublisher';
+import { CheckRunPublisher } from './checks/checkRunPublisher';
 import { loadWorkerConfig, WorkerConfig } from './config';
 import {
   createGitHubClients,
@@ -13,13 +13,19 @@ import {
   ReviewJobPayload,
 } from './queue/reviewQueue';
 import {
+  finalizeFailedOrStalledJobCheckRun,
+  RECONCILER_JOB_NAME,
+  registerReconcilerScheduler,
+  runOrphanCheckRunReconciler,
+} from './reconciler';
+import {
   closeRedisConnection,
-  createRedisProducerConnection,
   createRedisWorkerConnection,
   redactRedisUrl,
 } from './redis/connection';
 import { RedisGroqAccountBudget } from './redis/groqBudget';
 import { RedisModelConcurrencyLimiter } from './redis/modelSemaphore';
+import { RedisCheckRunStateStore, RedisPublishLockManager } from './redis/publishState';
 import { createDefaultGroqClient, GroqCompletionClient } from './reviewer/baseReviewer';
 import { sanitizeSingleLine } from './sanitizer';
 import {
@@ -49,6 +55,7 @@ export async function createReviewWorkerRuntime(options: {
   prClient?: GitHubPullRequestClient;
   checksClient?: GitHubChecksClient;
   groqClient?: GroqCompletionClient;
+  enableReconcilerScheduler?: boolean;
   logger?: WorkerLogger;
 }): Promise<ReviewWorkerRuntime> {
   const { config } = options;
@@ -72,10 +79,8 @@ export async function createReviewWorkerRuntime(options: {
     },
   });
 
-  const commandConnection = createRedisProducerConnection({
+  const commandConnection = createRedisWorkerConnection({
     redisUrl: config.redis.redisUrl,
-    enqueueTimeoutMs: Math.max(config.redis.enqueueTimeoutMs, 3000),
-    lazyConnect: false,
     logger: {
       log: (m) => logger.log(m),
       error: (m) => logger.error(m),
@@ -114,9 +119,14 @@ export async function createReviewWorkerRuntime(options: {
     logger,
   });
 
+  const stateStore = new RedisCheckRunStateStore(commandConnection, config.redis);
+  const publishLock = new RedisPublishLockManager(commandConnection, config.redis, {
+    defaultTtlMs: config.publishLockTtlMs,
+  });
+
   const publisher = new CheckRunPublisher({
     checksClient: githubClients.checksClient,
-    registry: new OpenCheckRunRegistry(),
+    registry: stateStore,
     config: {
       appId: config.githubAppId,
       checkRunName: config.checkRunName,
@@ -136,15 +146,47 @@ export async function createReviewWorkerRuntime(options: {
     groqClient,
     modelLimiter,
     accountBudget,
+    publishLock,
     redis: commandConnection,
     queueConfig: config.redis,
     shutdownSignal: shutdownController.signal,
     logger,
   };
 
+  if (options.enableReconcilerScheduler !== false) {
+    await registerReconcilerScheduler(queue, config).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error(
+        `Failed to register orphan reconciler scheduler: ${sanitizeSingleLine(redactRedisUrl(msg), 200)}`
+      );
+    });
+  }
+
   const worker = new Worker<ReviewJobPayload, WorkerReviewJobResult>(
     config.redis.queueName,
-    async (job, token) => executeWorkerReviewJob(job, token, deps),
+    async (job, token) => {
+      if (job.name === RECONCILER_JOB_NAME) {
+        const summary = await runOrphanCheckRunReconciler({
+          redis: commandConnection,
+          queue,
+          stateStore,
+          checksClient: githubClients.checksClient,
+          prClient: githubClients.prClient,
+          publisher,
+          config,
+          logger,
+        });
+        return {
+          status: 'completed',
+          jobId: job.id ?? RECONCILER_JOB_NAME,
+          deliveryId: 'reconciler',
+          headSha: '0'.repeat(40),
+          findingsCount: summary.scanned,
+          postedAnnotations: summary.reconciledInterrupted + summary.reconciledSuperseded,
+        };
+      }
+      return executeWorkerReviewJob(job, token, deps);
+    },
     {
       connection: workerConnection,
       ...(config.redis.queuePrefix ? { prefix: config.redis.queuePrefix } : {}),
@@ -161,11 +203,25 @@ export async function createReviewWorkerRuntime(options: {
     logger.error(`BullMQ worker error: ${sanitizeSingleLine(redactRedisUrl(err.message), 200)}`);
   });
 
+  worker.on('stalled', (jobId) => {
+    logger.error(`BullMQ job stalled: jobId=${sanitizeSingleLine(jobId, 80)}`);
+  });
+
   worker.on('failed', (job, err) => {
     const jobId = job?.id ?? 'unknown';
     logger.error(
       `BullMQ job failed: jobId=${sanitizeSingleLine(jobId, 80)} attempts=${job?.attemptsMade ?? 0} error="${sanitizeSingleLine(redactRedisUrl(err.message), 200)}"`
     );
+    if (job) {
+      void finalizeFailedOrStalledJobCheckRun({
+        job,
+        err,
+        stateStore,
+        publisher,
+        config,
+        logger,
+      });
+    }
   });
 
   let closed = false;
@@ -176,6 +232,7 @@ export async function createReviewWorkerRuntime(options: {
     closed = true;
     shutdownController.abort();
     await worker.close().catch(() => {});
+    await publishLock.releaseAllOwned().catch(() => {});
     await modelLimiter.releaseAllOwned().catch(() => {});
     await accountBudget.releaseAllOwned().catch(() => {});
     await queue.close().catch(() => {});

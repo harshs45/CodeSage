@@ -15,6 +15,7 @@ import { formatReviewLogBlock } from './logging/reviewLogger';
 import { RedisQueueConfig } from './config';
 import { ReviewJobPayload, validateReviewJobPayload } from './queue/reviewQueue';
 import { clearPendingPrJob } from './queue/supersedeRegistry';
+import { RedisPublishLockManager } from './redis/publishState';
 import {
   DistributedTokenBudget,
   GroqCompletionClient,
@@ -68,6 +69,7 @@ export interface WorkerJobDependencies {
   groqClient: GroqCompletionClient;
   modelLimiter?: ModelConcurrencyLimiter;
   accountBudget?: DistributedTokenBudget;
+  publishLock?: RedisPublishLockManager;
   redis?: Redis;
   queueConfig?: Pick<RedisQueueConfig, 'queuePrefix' | 'queueName'>;
   shutdownSignal?: AbortSignal;
@@ -562,6 +564,7 @@ export async function executeWorkerReviewJob(
     }
 
     // 4. Create or reuse in_progress Check Run and persist ID in job progress immediately
+    let reusedExistingCheckRun = false;
     if (deps.config.checkRunEnabled) {
       const started = await deps.publisher.prepareAndStartCheckRun({
         installationId: payload.installationId,
@@ -572,6 +575,10 @@ export async function executeWorkerReviewJob(
         headSha: payload.headSha,
         deliveryId: payload.deliveryId,
         isFork: Boolean(fetched.headRepoIsNull),
+        jobId,
+        preferredCheckRunId: activeCheckRunId,
+        reuseExistingInProgress: true,
+        publishLock: deps.publishLock,
         signal: reviewController.signal,
       });
 
@@ -617,6 +624,7 @@ export async function executeWorkerReviewJob(
         });
       }
 
+      reusedExistingCheckRun = Boolean(started.reused);
       activeCheckRunId = started.checkRunId;
       await safeUpdateProgress(job, {
         stage: 'in_progress',
@@ -625,7 +633,9 @@ export async function executeWorkerReviewJob(
         checkRunId: started.checkRunId,
         rateLimitRetries,
       });
-      logger.log(`STAGE_CHECK_RUN_STARTED ${logTag()} filesChanged=${fetched.files.length}`);
+      logger.log(
+        `STAGE_CHECK_RUN_STARTED ${logTag()} reused=${reusedExistingCheckRun} filesChanged=${fetched.files.length}`
+      );
     }
 
     // 5. Execute Phase 1 selection & Phase 3 multi-agent orchestration + mergeAgentFindings
@@ -830,6 +840,15 @@ export async function executeWorkerReviewJob(
           model: deps.config.groqModel,
           durationMs,
           maxAnnotations: deps.config.maxAnnotationsPerRun,
+        },
+        reconcileExistingAnnotations: reusedExistingCheckRun || job.attemptsMade > 0,
+        maxAnnotations: deps.config.maxAnnotationsPerRun,
+        publishLock: deps.publishLock,
+        lockIdentity: {
+          installationId: payload.installationId,
+          repositoryId: fetched.repoId ?? payload.repositoryId,
+          pullNumber: payload.pullRequestNumber,
+          headSha: payload.headSha,
         },
         signal: reviewController.signal,
       });

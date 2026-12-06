@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { classifyGitHubError, GitHubChecksClient, RemoteAnnotation } from '../github';
+import type { RedisPublishLockManager } from '../redis/publishState';
 import { sanitizeSingleLine } from '../sanitizer';
 import {
   CheckAnnotationInput,
@@ -24,14 +26,36 @@ export interface OpenCheckRunEntry {
   repo: string;
   headSha: string;
   deliveryId: string;
+  repositoryId?: number | string;
+  pullNumber?: number;
+  jobId?: string;
+  checkRunName?: string;
+  externalId?: string;
+  createdAtMs?: number;
 }
 
 export type CheckRunCompletionClaim = 'claimed' | 'untracked' | 'already_completed';
 
+export interface CheckRunStateStore {
+  register(entry: OpenCheckRunEntry): void | Promise<void>;
+  unregister(checkRunId: number): void | Promise<void>;
+  isCompleted(checkRunId: number): boolean | Promise<boolean>;
+  claimCompletion(checkRunId: number): CheckRunCompletionClaim | Promise<CheckRunCompletionClaim>;
+  claimAllOpen(): OpenCheckRunEntry[] | Promise<OpenCheckRunEntry[]>;
+  listOpen(): OpenCheckRunEntry[] | Promise<OpenCheckRunEntry[]>;
+  getCheckRunIdForReview?(identity: {
+    installationId: number;
+    repositoryId: number | string;
+    pullNumber: number;
+    headSha: string;
+  }): Promise<number | undefined> | number | undefined;
+}
+
 /**
  * Small in-memory registry of open `in_progress` Check Runs (identifiers only; no payloads or code).
+ * Retained for unit/standalone tests; distributed Phase 4 worker uses RedisCheckRunStateStore.
  */
-export class OpenCheckRunRegistry {
+export class OpenCheckRunRegistry implements CheckRunStateStore {
   private readonly openRuns = new Map<number, OpenCheckRunEntry>();
   private readonly completedIds = new Set<number>();
   private readonly maxCompletedHistory = 10000;
@@ -195,40 +219,74 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function annotationsMatch(remote: RemoteAnnotation, expected: CheckAnnotationInput): boolean {
-  return (
-    remote.path === expected.path &&
-    remote.start_line === expected.start_line &&
-    remote.end_line === expected.end_line &&
-    remote.annotation_level === expected.annotation_level &&
-    (remote.title ?? '') === expected.title &&
-    (remote.message ?? '') === expected.message
-  );
+export function buildAnnotationFingerprint(annotation: {
+  path: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  annotation_level: string | null;
+  message: string | null;
+}): string {
+  const messageHash = crypto
+    .createHash('sha256')
+    .update(annotation.message ?? '')
+    .digest('hex');
+  return JSON.stringify([
+    annotation.path ?? '',
+    annotation.start_line ?? 0,
+    annotation.end_line ?? 0,
+    annotation.annotation_level ?? '',
+    messageHash,
+  ]);
+}
+
+export interface ReconciledAnnotationsPlan {
+  toPost: CheckAnnotationInput[];
+  alreadyPresentCount: number;
+  remoteTotalCount: number;
 }
 
 /**
- * Reconciles remote annotations against the expected deterministic sequence.
- * Never relies on count alone; verifies exact ordered tuple equality for the entire prefix.
- * Returns the verified confirmed count (>= confirmedCount), or null if reconciliation is unsafe.
+ * Reconciles desired annotations against the annotations actually present on GitHub,
+ * comparing `(path, start_line, end_line, annotation_level, sha256(message))`.
+ * Works reliably even when findings reorder or change between retried attempts and caps total <= maxAnnotations.
  */
-export function reconcileAnnotationPrefix(
+export function reconcileMissingAnnotations(
   remote: RemoteAnnotation[],
   expected: CheckAnnotationInput[],
-  confirmedCount: number
-): number | null {
-  if (remote.length < confirmedCount || remote.length > expected.length) {
-    return null;
+  maxAnnotations = 200
+): ReconciledAnnotationsPlan {
+  const remoteCounts = new Map<string, number>();
+  for (const ann of remote) {
+    const fp = buildAnnotationFingerprint(ann);
+    remoteCounts.set(fp, (remoteCounts.get(fp) ?? 0) + 1);
   }
-  for (let i = 0; i < remote.length; i++) {
-    if (!annotationsMatch(remote[i], expected[i])) {
-      return null;
+
+  const remainingCapacity = Math.max(0, maxAnnotations - remote.length);
+  const toPost: CheckAnnotationInput[] = [];
+  let alreadyPresentCount = 0;
+
+  for (const ann of expected) {
+    const fp = buildAnnotationFingerprint(ann);
+    const presentCount = remoteCounts.get(fp) ?? 0;
+    if (presentCount > 0) {
+      remoteCounts.set(fp, presentCount - 1);
+      alreadyPresentCount++;
+      continue;
+    }
+    if (toPost.length < remainingCapacity) {
+      toPost.push(ann);
     }
   }
-  return remote.length;
+
+  return {
+    toPost,
+    alreadyPresentCount,
+    remoteTotalCount: remote.length,
+  };
 }
 
 export type StartCheckRunOutcome =
-  | { status: 'created'; checkRunId: number }
+  | { status: 'created'; checkRunId: number; reused?: boolean }
   | { status: 'already_reviewed'; checkRunId: number }
   | { status: 'permission_denied'; safeMessage: string }
   | { status: 'rejected_fork'; safeMessage: string }
@@ -236,10 +294,38 @@ export type StartCheckRunOutcome =
   | { status: 'aborted' }
   | { status: 'failed'; errorCode: string; safeMessage: string };
 
+function isPromiseLike<T>(val: T | Promise<T>): val is Promise<T> {
+  return typeof (val as { then?: unknown } | null)?.then === 'function';
+}
+
+function mergeAbortSignals(a?: AbortSignal, b?: AbortSignal): { signal?: AbortSignal; cleanup: () => void } {
+  if (!a && !b) {
+    return { signal: undefined, cleanup: () => {} };
+  }
+  if (!a) return { signal: b, cleanup: () => {} };
+  if (!b) return { signal: a, cleanup: () => {} };
+
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (a.aborted || b.aborted) {
+    controller.abort();
+  } else {
+    a.addEventListener('abort', onAbort, { once: true });
+    b.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      a.removeEventListener('abort', onAbort);
+      b.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
 export class CheckRunPublisher {
   private readonly checksClient: GitHubChecksClient;
   private readonly config: CheckRunPublisherConfig;
-  private readonly registry: OpenCheckRunRegistry;
+  private readonly registry: CheckRunStateStore;
   private readonly logger: PublisherLogger;
   private readonly nowFn: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
@@ -249,7 +335,7 @@ export class CheckRunPublisher {
   constructor(options: {
     checksClient: GitHubChecksClient;
     config: CheckRunPublisherConfig;
-    registry: OpenCheckRunRegistry;
+    registry: CheckRunStateStore;
     logger?: PublisherLogger;
   }) {
     this.checksClient = options.checksClient;
@@ -317,172 +403,314 @@ export class CheckRunPublisher {
     headSha: string;
     deliveryId: string;
     isFork: boolean;
+    jobId?: string;
+    preferredCheckRunId?: number;
+    reuseExistingInProgress?: boolean;
+    publishLock?: RedisPublishLockManager;
     signal?: AbortSignal;
   }): Promise<StartCheckRunOutcome> {
-    const deadlineAt = this.nowFn() + this.config.publishBudgetMs;
-    const shortSha = sanitizeSingleLine(params.headSha.slice(0, 7), 16);
-    const repoFullName = `${sanitizeSingleLine(params.owner, 100)}/${sanitizeSingleLine(params.repo, 100)}`;
+    const executeStart = async (effectiveSignal?: AbortSignal): Promise<StartCheckRunOutcome> => {
+      const deadlineAt = this.nowFn() + this.config.publishBudgetMs;
+      const shortSha = sanitizeSingleLine(params.headSha.slice(0, 7), 16);
+      const repoFullName = `${sanitizeSingleLine(params.owner, 100)}/${sanitizeSingleLine(params.repo, 100)}`;
+      const externalId = buildExternalId(params.repoId, params.pullNumber, params.headSha);
 
-    // 1. Inspect existing Check Runs for this SHA
-    try {
-      const existingRuns = await this.runWithSimpleRetry(
-        deadlineAt,
-        params.signal,
-        (forceRefreshAuth, timeoutMs) =>
-          this.checksClient.listCheckRunsForRef({
+      try {
+        // 0. If a stored Check Run ID exists (from job.progress or Redis state store), inspect it first
+        const candidateId =
+          params.preferredCheckRunId ??
+          (await this.registry.getCheckRunIdForReview?.({
             installationId: params.installationId,
-            owner: params.owner,
-            repo: params.repo,
-            ref: params.headSha,
-            signal: params.signal,
-            timeoutMs,
-            forceRefreshAuth,
-          })
-      );
-
-      const codeSageRuns = existingRuns.filter(
-        (run) =>
-          run.appId !== null &&
-          String(run.appId) === String(this.config.appId) &&
-          run.name === this.config.checkRunName
-      );
-
-      const completedRealReview = codeSageRuns.find(
-        (run) =>
-          run.status === 'completed' &&
-          typeof run.title === 'string' &&
-          run.title.startsWith(REVIEW_COMPLETE_TITLE_PREFIX)
-      );
-
-      if (completedRealReview) {
-        this.logger.log(
-          `ALREADY REVIEWED for ${shortSha} (repo=${repoFullName}, pr=#${params.pullNumber}, checkRunId=${completedRealReview.id})`
-        );
-        return { status: 'already_reviewed', checkRunId: completedRealReview.id };
-      }
-
-      // Close any untracked orphan in_progress/queued CodeSage runs
-      const orphanRuns = codeSageRuns.filter(
-        (run) => run.status === 'in_progress' || run.status === 'queued'
-      );
-      for (const orphan of orphanRuns) {
-        try {
-          await this.runWithSimpleRetry(
-            deadlineAt,
-            params.signal,
-            (forceRefreshAuth, timeoutMs) =>
-              this.checksClient.updateCheckRun({
-                installationId: params.installationId,
-                owner: params.owner,
-                repo: params.repo,
-                checkRunId: orphan.id,
-                status: 'completed',
-                conclusion: 'neutral',
-                completedAt: new Date().toISOString(),
-                output: {
-                  title: PREVIOUS_INTERRUPTED_TITLE,
-                  summary:
-                    'A previous CodeSage review attempt for this commit did not finish and was closed before starting a fresh review.',
-                },
-                signal: params.signal,
-                timeoutMs,
-                forceRefreshAuth,
-              })
-          );
-        } catch (err) {
-          const classified = classifyGitHubError(err);
-          this.logger.error(
-            `Failed to close orphan Check Run id=${orphan.id} (repo=${repoFullName}, sha=${shortSha}): ${classified.safeMessage}`
-          );
-        }
-      }
-    } catch (err) {
-      if (params.signal?.aborted) {
-        return { status: 'aborted' };
-      }
-      const status = getHttpStatus(err);
-      const classified = classifyGitHubError(err);
-      if (status === 403) {
-        this.logger.error(
-          `CHECK_RUN_PERMISSION_DENIED (listForRef) repo=${repoFullName} sha=${shortSha} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${classified.safeMessage}`
-        );
-        return { status: 'permission_denied', safeMessage: classified.safeMessage };
-      }
-      return {
-        status: 'failed',
-        errorCode: classified.errorCode,
-        safeMessage: classified.safeMessage,
-      };
-    }
-
-    // 2. Create fresh in_progress Check Run in the base repository
-    const externalId = buildExternalId(params.repoId, params.pullNumber, params.headSha);
-    try {
-      const created = await this.runWithSimpleRetry(
-        deadlineAt,
-        params.signal,
-        (forceRefreshAuth, timeoutMs) =>
-          this.checksClient.createCheckRun({
-            installationId: params.installationId,
-            owner: params.owner,
-            repo: params.repo,
-            name: this.config.checkRunName,
+            repositoryId: params.repoId,
+            pullNumber: params.pullNumber,
             headSha: params.headSha,
-            externalId,
-            status: 'in_progress',
-            output: {
-              title: 'Review in progress',
-              summary: 'CodeSage is analyzing pull request changes...',
-            },
-            signal: params.signal,
-            timeoutMs,
-            forceRefreshAuth,
-          })
-      );
+          }));
 
-      this.registry.register({
-        checkRunId: created.id,
-        installationId: params.installationId,
-        owner: params.owner,
-        repo: params.repo,
-        headSha: params.headSha,
-        deliveryId: params.deliveryId,
-      });
-
-      return { status: 'created', checkRunId: created.id };
-    } catch (err) {
-      if (params.signal?.aborted) {
-        return { status: 'aborted' };
-      }
-      const status = getHttpStatus(err);
-      const classified = classifyGitHubError(err);
-
-      if (status === 403) {
-        this.logger.error(
-          `CHECK_RUN_PERMISSION_DENIED (create) repo=${repoFullName} sha=${shortSha} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${classified.safeMessage}`
-        );
-        return { status: 'permission_denied', safeMessage: classified.safeMessage };
-      }
-
-      if (status === 404 || status === 422) {
-        if (params.isFork) {
-          this.logger.error(
-            `CHECK_RUN_REJECTED_FORK repo=${repoFullName} sha=${shortSha} status=${status} delivery=${sanitizeSingleLine(params.deliveryId, 80)}`
-          );
-          return { status: 'rejected_fork', safeMessage: classified.safeMessage };
+        if (params.reuseExistingInProgress && candidateId && this.checksClient.getCheckRun) {
+          try {
+            const directRun = await this.runWithSimpleRetry(
+              deadlineAt,
+              effectiveSignal,
+              (forceRefreshAuth, timeoutMs) =>
+                this.checksClient.getCheckRun!({
+                  installationId: params.installationId,
+                  owner: params.owner,
+                  repo: params.repo,
+                  checkRunId: candidateId,
+                  signal: effectiveSignal,
+                  timeoutMs,
+                  forceRefreshAuth,
+                })
+            );
+            if (
+              directRun.appId !== null &&
+              String(directRun.appId) === String(this.config.appId) &&
+              directRun.name === this.config.checkRunName
+            ) {
+              if (
+                directRun.status === 'completed' &&
+                typeof directRun.title === 'string' &&
+                directRun.title.startsWith(REVIEW_COMPLETE_TITLE_PREFIX)
+              ) {
+                await this.registry.unregister(directRun.id);
+                return { status: 'already_reviewed', checkRunId: directRun.id };
+              }
+              if (directRun.status === 'in_progress' || directRun.status === 'queued') {
+                await this.registry.register({
+                  checkRunId: directRun.id,
+                  installationId: params.installationId,
+                  owner: params.owner,
+                  repo: params.repo,
+                  repositoryId: params.repoId,
+                  pullNumber: params.pullNumber,
+                  headSha: params.headSha,
+                  deliveryId: params.deliveryId,
+                  jobId: params.jobId,
+                  checkRunName: this.config.checkRunName,
+                  externalId,
+                });
+                return { status: 'created', checkRunId: directRun.id, reused: true };
+              }
+            }
+          } catch {
+            // Fall back to listCheckRunsForRef lookup below if direct lookup fails (e.g. 404/transient)
+          }
         }
-        this.logger.error(
-          `CHECK_RUN_REJECTED repo=${repoFullName} sha=${shortSha} status=${status} delivery=${sanitizeSingleLine(params.deliveryId, 80)}`
+
+        // 1. Inspect existing Check Runs for this SHA + check name belonging to this app
+        const existingRuns = await this.runWithSimpleRetry(
+          deadlineAt,
+          effectiveSignal,
+          (forceRefreshAuth, timeoutMs) =>
+            this.checksClient.listCheckRunsForRef({
+              installationId: params.installationId,
+              owner: params.owner,
+              repo: params.repo,
+              ref: params.headSha,
+              signal: effectiveSignal,
+              timeoutMs,
+              forceRefreshAuth,
+            })
         );
-        return { status: 'rejected', safeMessage: classified.safeMessage };
+
+        const codeSageRuns = existingRuns.filter(
+          (run) =>
+            run.appId !== null &&
+            String(run.appId) === String(this.config.appId) &&
+            run.name === this.config.checkRunName
+        );
+
+        const completedRealReview = codeSageRuns.find(
+          (run) =>
+            run.status === 'completed' &&
+            typeof run.title === 'string' &&
+            run.title.startsWith(REVIEW_COMPLETE_TITLE_PREFIX)
+        );
+
+        if (completedRealReview) {
+          this.logger.log(
+            `ALREADY REVIEWED for ${shortSha} (repo=${repoFullName}, pr=#${params.pullNumber}, checkRunId=${completedRealReview.id})`
+          );
+          return { status: 'already_reviewed', checkRunId: completedRealReview.id };
+        }
+
+        const openRuns = codeSageRuns.filter(
+          (run) => run.status === 'in_progress' || run.status === 'queued'
+        );
+
+        if (params.reuseExistingInProgress && openRuns.length > 0) {
+          // Reuse most recent matching in_progress run (recovering from crash before persisting ID),
+          // and close any extra older duplicates if multiple exist.
+          const chosen =
+            (candidateId ? openRuns.find((r) => r.id === candidateId) : undefined) ??
+            openRuns[openRuns.length - 1];
+          for (const extra of openRuns) {
+            if (extra.id === chosen.id) continue;
+            await this.runWithSimpleRetry(
+              deadlineAt,
+              effectiveSignal,
+              (forceRefreshAuth, timeoutMs) =>
+                this.checksClient.updateCheckRun({
+                  installationId: params.installationId,
+                  owner: params.owner,
+                  repo: params.repo,
+                  checkRunId: extra.id,
+                  status: 'completed',
+                  conclusion: 'neutral',
+                  completedAt: new Date().toISOString(),
+                  output: {
+                    title: PREVIOUS_INTERRUPTED_TITLE,
+                    summary: 'Superseded duplicate in-progress CodeSage check run.',
+                  },
+                  signal: effectiveSignal,
+                  timeoutMs,
+                  forceRefreshAuth,
+                })
+            ).catch(() => {});
+          }
+
+          await this.registry.register({
+            checkRunId: chosen.id,
+            installationId: params.installationId,
+            owner: params.owner,
+            repo: params.repo,
+            repositoryId: params.repoId,
+            pullNumber: params.pullNumber,
+            headSha: params.headSha,
+            deliveryId: params.deliveryId,
+            jobId: params.jobId,
+            checkRunName: this.config.checkRunName,
+            externalId,
+          });
+          return { status: 'created', checkRunId: chosen.id, reused: true };
+        }
+
+        // Phase 2 default behavior: close untracked orphan in_progress/queued CodeSage runs
+        for (const orphan of openRuns) {
+          try {
+            await this.runWithSimpleRetry(
+              deadlineAt,
+              effectiveSignal,
+              (forceRefreshAuth, timeoutMs) =>
+                this.checksClient.updateCheckRun({
+                  installationId: params.installationId,
+                  owner: params.owner,
+                  repo: params.repo,
+                  checkRunId: orphan.id,
+                  status: 'completed',
+                  conclusion: 'neutral',
+                  completedAt: new Date().toISOString(),
+                  output: {
+                    title: PREVIOUS_INTERRUPTED_TITLE,
+                    summary:
+                      'A previous CodeSage review attempt for this commit did not finish and was closed before starting a fresh review.',
+                  },
+                  signal: effectiveSignal,
+                  timeoutMs,
+                  forceRefreshAuth,
+                })
+            );
+          } catch (err) {
+            const classified = classifyGitHubError(err);
+            this.logger.error(
+              `Failed to close orphan Check Run id=${orphan.id} (repo=${repoFullName}, sha=${shortSha}): ${classified.safeMessage}`
+            );
+          }
+        }
+      } catch (err) {
+        if (effectiveSignal?.aborted) {
+          return { status: 'aborted' };
+        }
+        const status = getHttpStatus(err);
+        const classified = classifyGitHubError(err);
+        if (status === 403) {
+          this.logger.error(
+            `CHECK_RUN_PERMISSION_DENIED (listForRef) repo=${repoFullName} sha=${shortSha} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${classified.safeMessage}`
+          );
+          return { status: 'permission_denied', safeMessage: classified.safeMessage };
+        }
+        return {
+          status: 'failed',
+          errorCode: classified.errorCode,
+          safeMessage: classified.safeMessage,
+        };
       }
 
-      return {
-        status: 'failed',
-        errorCode: classified.errorCode,
-        safeMessage: classified.safeMessage,
-      };
+      // 2. Create fresh in_progress Check Run in the base repository
+      try {
+        const created = await this.runWithSimpleRetry(
+          deadlineAt,
+          effectiveSignal,
+          (forceRefreshAuth, timeoutMs) =>
+            this.checksClient.createCheckRun({
+              installationId: params.installationId,
+              owner: params.owner,
+              repo: params.repo,
+              name: this.config.checkRunName,
+              headSha: params.headSha,
+              externalId,
+              status: 'in_progress',
+              output: {
+                title: 'Review in progress',
+                summary: 'CodeSage is analyzing pull request changes...',
+              },
+              signal: effectiveSignal,
+              timeoutMs,
+              forceRefreshAuth,
+            })
+        );
+
+        await this.registry.register({
+          checkRunId: created.id,
+          installationId: params.installationId,
+          owner: params.owner,
+          repo: params.repo,
+          repositoryId: params.repoId,
+          pullNumber: params.pullNumber,
+          headSha: params.headSha,
+          deliveryId: params.deliveryId,
+          jobId: params.jobId,
+          checkRunName: this.config.checkRunName,
+          externalId,
+        });
+
+        return { status: 'created', checkRunId: created.id, reused: false };
+      } catch (err) {
+        if (effectiveSignal?.aborted) {
+          return { status: 'aborted' };
+        }
+        const status = getHttpStatus(err);
+        const classified = classifyGitHubError(err);
+
+        if (status === 403) {
+          this.logger.error(
+            `CHECK_RUN_PERMISSION_DENIED (create) repo=${repoFullName} sha=${shortSha} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${classified.safeMessage}`
+          );
+          return { status: 'permission_denied', safeMessage: classified.safeMessage };
+        }
+
+        if (status === 404 || status === 422) {
+          if (params.isFork) {
+            this.logger.error(
+              `CHECK_RUN_REJECTED_FORK repo=${repoFullName} sha=${shortSha} status=${status} delivery=${sanitizeSingleLine(params.deliveryId, 80)}`
+            );
+            return { status: 'rejected_fork', safeMessage: classified.safeMessage };
+          }
+          this.logger.error(
+            `CHECK_RUN_REJECTED repo=${repoFullName} sha=${shortSha} status=${status} delivery=${sanitizeSingleLine(params.deliveryId, 80)}`
+          );
+          return { status: 'rejected', safeMessage: classified.safeMessage };
+        }
+
+        return {
+          status: 'failed',
+          errorCode: classified.errorCode,
+          safeMessage: classified.safeMessage,
+        };
+      }
+    };
+
+    if (params.publishLock) {
+      return params.publishLock.withLock(
+        {
+          installationId: params.installationId,
+          repositoryId: params.repoId,
+          pullNumber: params.pullNumber,
+          headSha: params.headSha,
+        },
+        async (lock) => {
+          const merged = mergeAbortSignals(params.signal, lock.lockSignal);
+          try {
+            return await executeStart(merged.signal);
+          } finally {
+            merged.cleanup();
+          }
+        },
+        { signal: params.signal }
+      );
     }
+
+    return executeStart(params.signal);
   }
 
   async completeCheckRun(params: {
@@ -494,242 +722,289 @@ export class CheckRunPublisher {
     output: CheckRunOutputPayload;
     reviewResult?: ReviewResult;
     outputContext?: BuildCheckOutputContext;
+    reconcileExistingAnnotations?: boolean;
+    maxAnnotations?: number;
+    publishLock?: RedisPublishLockManager;
+    lockIdentity?: {
+      installationId: number;
+      repositoryId: number | string;
+      pullNumber: number;
+      headSha: string;
+    };
     signal?: AbortSignal;
   }): Promise<CheckPublishOutcome> {
-    const deadlineAt = this.nowFn() + this.config.publishBudgetMs;
-    const allAnnotations = params.output.annotations;
-    let confirmedCount = 0;
-    let partialReason: string | null = null;
+    const executeComplete = async (effectiveSignal?: AbortSignal): Promise<CheckPublishOutcome> => {
+      const deadlineAt = this.nowFn() + this.config.publishBudgetMs;
+      const allAnnotations = params.output.annotations;
+      const maxAnnotationsCap = params.maxAnnotations ?? 200;
+      let postedCount = 0;
+      let partialReason: string | null = null;
 
-    if (this.registry.isCompleted(params.checkRunId)) {
-      return {
-        status: 'interrupted',
-        checkRunId: params.checkRunId,
-        postedAnnotations: 0,
-        totalAnnotations: allAnnotations.length,
-      };
-    }
+      const initialCompletedRes = this.registry.isCompleted(params.checkRunId);
+      const initialAlreadyCompleted = isPromiseLike(initialCompletedRes)
+        ? await initialCompletedRes
+        : initialCompletedRes;
+      if (initialAlreadyCompleted) {
+        return {
+          status: 'interrupted',
+          checkRunId: params.checkRunId,
+          postedAnnotations: 0,
+          totalAnnotations: allAnnotations.length,
+        };
+      }
 
-    // 1. Send annotations in batches of <= 50 while keeping status in_progress
-    if (allAnnotations.length > 0) {
-      while (confirmedCount < allAnnotations.length) {
-        if (this.registry.isCompleted(params.checkRunId)) {
-          return {
-            status: 'interrupted',
-            checkRunId: params.checkRunId,
-            postedAnnotations: confirmedCount,
-            totalAnnotations: allAnnotations.length,
-          };
-        }
-        if (params.signal?.aborted) {
-          partialReason = 'Review was cancelled or aborted before publishing all annotations.';
-          break;
-        }
-        if (this.nowFn() >= deadlineAt) {
-          partialReason = 'Check Run publishing time budget expired.';
-          break;
-        }
+      // 1. Determine which annotations are not yet present on GitHub (via reality reconciliation),
+      //    then send remaining annotations in batches of <= 50 while keeping status in_progress.
+      if (allAnnotations.length > 0) {
+        let pendingQueue = [...allAnnotations];
 
-        const nextBatch = allAnnotations.slice(
-          confirmedCount,
-          confirmedCount + ANNOTATION_BATCH_SIZE
-        );
-
-        let batchSent = false;
-        let attempt = 0;
-        let refreshedAuth = false;
-
-        while (attempt < this.maxAttempts && !batchSent) {
-          attempt++;
-          const remaining = deadlineAt - this.nowFn();
-          if (remaining <= 0) {
-            partialReason = 'Check Run publishing time budget expired.';
-            break;
-          }
-          const timeoutMs = Math.min(this.config.requestTimeoutMs, remaining);
-
+        if (params.reconcileExistingAnnotations) {
           try {
-            await this.checksClient.updateCheckRun({
+            const remote = await this.checksClient.listCheckRunAnnotations({
               installationId: params.installationId,
               owner: params.owner,
               repo: params.repo,
               checkRunId: params.checkRunId,
-              status: 'in_progress',
-              output: {
-                title: params.output.title,
-                summary: params.output.summary,
-                annotations: nextBatch,
-              },
-              signal: params.signal,
-              timeoutMs,
-              forceRefreshAuth: refreshedAuth,
+              signal: effectiveSignal,
+              timeoutMs: Math.min(this.config.requestTimeoutMs, Math.max(1, deadlineAt - this.nowFn())),
             });
-            confirmedCount += nextBatch.length;
-            batchSent = true;
+            const plan = reconcileMissingAnnotations(remote, allAnnotations, maxAnnotationsCap);
+            pendingQueue = plan.toPost;
+            postedCount = Math.min(maxAnnotationsCap, plan.alreadyPresentCount);
           } catch (err) {
-            if (this.registry.isCompleted(params.checkRunId)) {
-              return {
-                status: 'interrupted',
-                checkRunId: params.checkRunId,
-                postedAnnotations: confirmedCount,
-                totalAnnotations: allAnnotations.length,
-              };
-            }
-            if (params.signal?.aborted) {
-              partialReason = 'Review aborted during annotation publishing.';
+            const classified = classifyGitHubError(err);
+            partialReason = `Unable to inspect existing annotations on Check Run: ${classified.safeMessage}`;
+            pendingQueue = [];
+          }
+        }
+
+        while (pendingQueue.length > 0 && partialReason === null) {
+          const loopCompletedRes = this.registry.isCompleted(params.checkRunId);
+          if (isPromiseLike(loopCompletedRes) ? await loopCompletedRes : loopCompletedRes) {
+            return {
+              status: 'interrupted',
+              checkRunId: params.checkRunId,
+              postedAnnotations: postedCount,
+              totalAnnotations: allAnnotations.length,
+            };
+          }
+          if (effectiveSignal?.aborted) {
+            partialReason = 'Review was cancelled or aborted before publishing all annotations.';
+            break;
+          }
+          if (this.nowFn() >= deadlineAt) {
+            partialReason = 'Check Run publishing time budget expired.';
+            break;
+          }
+
+          const nextBatch = pendingQueue.slice(0, ANNOTATION_BATCH_SIZE);
+          let batchSent = false;
+          let attempt = 0;
+          let refreshedAuth = false;
+
+          while (attempt < this.maxAttempts && !batchSent) {
+            attempt++;
+            const remaining = deadlineAt - this.nowFn();
+            if (remaining <= 0) {
+              partialReason = 'Check Run publishing time budget expired.';
               break;
             }
-            const status = getHttpStatus(err);
-            if (status === 401 && !refreshedAuth) {
-              refreshedAuth = true;
-              continue;
-            }
+            const timeoutMs = Math.min(this.config.requestTimeoutMs, remaining);
 
-            if (isRetryableHttpFailure(err)) {
-              if (attempt >= this.maxAttempts) {
-                partialReason = `Annotation batch failed after ${attempt} attempts (HTTP ${status}).`;
-                break;
-              }
-              const delayMs = parseGitHubRetryDelayMs(err, attempt, this.randomFn);
-              if (delayMs >= deadlineAt - this.nowFn()) {
-                partialReason = 'Check Run publishing budget exceeded before retry.';
-                break;
-              }
-              await this.sleepFn(delayMs);
-              continue;
-            }
-
-            if (isAmbiguousTransportFailure(err)) {
-              // Outcome unknown: list annotations and reconcile exact ordered prefix before resuming
-              try {
-                const remote = await this.checksClient.listCheckRunAnnotations({
-                  installationId: params.installationId,
-                  owner: params.owner,
-                  repo: params.repo,
+            try {
+              await this.checksClient.updateCheckRun({
+                installationId: params.installationId,
+                owner: params.owner,
+                repo: params.repo,
+                checkRunId: params.checkRunId,
+                status: 'in_progress',
+                output: {
+                  title: params.output.title,
+                  summary: params.output.summary,
+                  annotations: nextBatch,
+                },
+                signal: effectiveSignal,
+                timeoutMs,
+                forceRefreshAuth: refreshedAuth,
+              });
+              pendingQueue = pendingQueue.slice(nextBatch.length);
+              postedCount = Math.min(maxAnnotationsCap, postedCount + nextBatch.length);
+              batchSent = true;
+            } catch (err) {
+              const catchCompletedRes = this.registry.isCompleted(params.checkRunId);
+              if (isPromiseLike(catchCompletedRes) ? await catchCompletedRes : catchCompletedRes) {
+                return {
+                  status: 'interrupted',
                   checkRunId: params.checkRunId,
-                  signal: params.signal,
-                  timeoutMs: Math.min(this.config.requestTimeoutMs, Math.max(1, deadlineAt - this.nowFn())),
-                });
+                  postedAnnotations: postedCount,
+                  totalAnnotations: allAnnotations.length,
+                };
+              }
+              if (effectiveSignal?.aborted) {
+                partialReason = 'Review aborted during annotation publishing.';
+                break;
+              }
+              const status = getHttpStatus(err);
+              if (status === 401 && !refreshedAuth) {
+                refreshedAuth = true;
+                continue;
+              }
 
-                const reconciled = reconcileAnnotationPrefix(
-                  remote,
-                  allAnnotations,
-                  confirmedCount
-                );
-                if (reconciled === null) {
-                  partialReason =
-                    'Ambiguous annotation update could not be safely reconciled against GitHub.';
+              if (isRetryableHttpFailure(err)) {
+                if (attempt >= this.maxAttempts) {
+                  partialReason = `Annotation batch failed after ${attempt} attempts (HTTP ${status}).`;
                   break;
                 }
-                confirmedCount = reconciled;
-                batchSent = true;
-                break;
-              } catch {
-                partialReason =
-                  'Ambiguous annotation update failed and annotation listing could not verify state.';
-                break;
+                const delayMs = parseGitHubRetryDelayMs(err, attempt, this.randomFn);
+                if (delayMs >= deadlineAt - this.nowFn()) {
+                  partialReason = 'Check Run publishing budget exceeded before retry.';
+                  break;
+                }
+                await this.sleepFn(delayMs);
+                continue;
               }
-            }
 
-            // Non-retryable 4xx (e.g. 422 invalid annotation line)
-            const classified = classifyGitHubError(err);
-            partialReason = classified.safeMessage;
+              if (isAmbiguousTransportFailure(err)) {
+                // Outcome unknown: list annotations and reconcile via fingerprint comparison
+                try {
+                  const remote = await this.checksClient.listCheckRunAnnotations({
+                    installationId: params.installationId,
+                    owner: params.owner,
+                    repo: params.repo,
+                    checkRunId: params.checkRunId,
+                    signal: effectiveSignal,
+                    timeoutMs: Math.min(this.config.requestTimeoutMs, Math.max(1, deadlineAt - this.nowFn())),
+                  });
+                  const plan = reconcileMissingAnnotations(remote, allAnnotations, maxAnnotationsCap);
+                  pendingQueue = plan.toPost;
+                  postedCount = Math.min(maxAnnotationsCap, plan.alreadyPresentCount);
+                  batchSent = true;
+                  break;
+                } catch {
+                  partialReason =
+                    'Ambiguous annotation update failed and annotation listing could not verify state.';
+                  break;
+                }
+              }
+
+              // Non-retryable 4xx (e.g. 422 invalid annotation line)
+              const classified = classifyGitHubError(err);
+              partialReason = classified.safeMessage;
+              break;
+            }
+          }
+
+          if (partialReason !== null) {
             break;
           }
         }
-
-        if (partialReason !== null) {
-          break;
-        }
       }
-    }
 
-    // 2. Claim single-winner completion ownership before sending final update WITHOUT annotations
-    const completionClaim = this.registry.claimCompletion(params.checkRunId);
-    if (completionClaim === 'already_completed') {
-      return {
-        status: 'interrupted',
-        checkRunId: params.checkRunId,
-        postedAnnotations: confirmedCount,
-        totalAnnotations: allAnnotations.length,
-      };
-    }
-
-    let finalOutput = params.output;
-    if (partialReason !== null) {
-      this.logger.error(
-        `CHECK_ANNOTATIONS_PARTIAL checkRunId=${params.checkRunId} posted=${confirmedCount}/${allAnnotations.length} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${sanitizeSingleLine(partialReason, 200)}`
-      );
-      if (params.reviewResult && params.outputContext) {
-        finalOutput = buildPartialPublishingCheckOutput(
-          params.output,
-          params.reviewResult,
-          {
-            ...params.outputContext,
-            partialPublishing: {
-              posted: confirmedCount,
-              total: allAnnotations.length,
-              reason: partialReason,
-            },
-          }
-        );
-      } else {
-        finalOutput = {
-          ...params.output,
-          conclusion: 'neutral',
-          summary: `${params.output.summary}\n\n**Partial annotation publishing notice:** Posted ${confirmedCount} of ${allAnnotations.length} annotations (${sanitizeSingleLine(partialReason, 200)}).`,
+      // 2. Claim single-winner completion ownership before sending final update WITHOUT annotations
+      const claimRes = this.registry.claimCompletion(params.checkRunId);
+      const completionClaim = isPromiseLike(claimRes) ? await claimRes : claimRes;
+      if (completionClaim === 'already_completed') {
+        return {
+          status: 'interrupted',
+          checkRunId: params.checkRunId,
+          postedAnnotations: postedCount,
+          totalAnnotations: allAnnotations.length,
         };
       }
+
+      let finalOutput = params.output;
+      if (partialReason !== null) {
+        this.logger.error(
+          `CHECK_ANNOTATIONS_PARTIAL checkRunId=${params.checkRunId} posted=${postedCount}/${allAnnotations.length} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${sanitizeSingleLine(partialReason, 200)}`
+        );
+        if (params.reviewResult && params.outputContext) {
+          finalOutput = buildPartialPublishingCheckOutput(
+            params.output,
+            params.reviewResult,
+            {
+              ...params.outputContext,
+              partialPublishing: {
+                posted: postedCount,
+                total: allAnnotations.length,
+                reason: partialReason,
+              },
+            }
+          );
+        } else {
+          finalOutput = {
+            ...params.output,
+            conclusion: 'neutral',
+            summary: `${params.output.summary}\n\n**Partial annotation publishing notice:** Posted ${postedCount} of ${allAnnotations.length} annotations (${sanitizeSingleLine(partialReason, 200)}).`,
+          };
+        }
+      }
+
+      const completionDeadline = Math.max(deadlineAt, this.nowFn() + this.config.requestTimeoutMs);
+      try {
+        await this.runWithSimpleRetry(
+          completionDeadline,
+          effectiveSignal,
+          (forceRefreshAuth, timeoutMs) =>
+            this.checksClient.updateCheckRun({
+              installationId: params.installationId,
+              owner: params.owner,
+              repo: params.repo,
+              checkRunId: params.checkRunId,
+              status: 'completed',
+              conclusion: finalOutput.conclusion,
+              completedAt: new Date().toISOString(),
+              output: {
+                title: finalOutput.title,
+                summary: finalOutput.summary,
+                ...(finalOutput.text ? { text: finalOutput.text } : {}),
+              },
+              signal: effectiveSignal,
+              timeoutMs,
+              forceRefreshAuth,
+            })
+        );
+
+        await this.registry.unregister(params.checkRunId);
+        return {
+          status: partialReason !== null ? 'partial' : 'published',
+          checkRunId: params.checkRunId,
+          postedAnnotations: postedCount,
+          totalAnnotations: allAnnotations.length,
+          ...(partialReason ? { safeMessage: partialReason } : {}),
+        };
+      } catch (err) {
+        const classified = classifyGitHubError(err);
+        this.logger.error(
+          `CHECK_RUN_COMPLETE_FAILED checkRunId=${params.checkRunId} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${classified.safeMessage}`
+        );
+        await this.registry.unregister(params.checkRunId);
+        return {
+          status: 'failed',
+          checkRunId: params.checkRunId,
+          postedAnnotations: postedCount,
+          totalAnnotations: allAnnotations.length,
+          errorCode: classified.errorCode,
+          safeMessage: classified.safeMessage,
+        };
+      }
+    };
+
+    if (params.publishLock && params.lockIdentity) {
+      return params.publishLock.withLock(
+        params.lockIdentity,
+        async (lock) => {
+          const merged = mergeAbortSignals(params.signal, lock.lockSignal);
+          try {
+            return await executeComplete(merged.signal);
+          } finally {
+            merged.cleanup();
+          }
+        },
+        { signal: params.signal }
+      );
     }
 
-    const completionDeadline = Math.max(deadlineAt, this.nowFn() + this.config.requestTimeoutMs);
-    try {
-      await this.runWithSimpleRetry(
-        completionDeadline,
-        params.signal,
-        (forceRefreshAuth, timeoutMs) =>
-          this.checksClient.updateCheckRun({
-            installationId: params.installationId,
-            owner: params.owner,
-            repo: params.repo,
-            checkRunId: params.checkRunId,
-            status: 'completed',
-            conclusion: finalOutput.conclusion,
-            completedAt: new Date().toISOString(),
-            output: {
-              title: finalOutput.title,
-              summary: finalOutput.summary,
-              ...(finalOutput.text ? { text: finalOutput.text } : {}),
-            },
-            signal: params.signal,
-            timeoutMs,
-            forceRefreshAuth,
-          })
-      );
-
-      this.registry.unregister(params.checkRunId);
-      return {
-        status: partialReason !== null ? 'partial' : 'published',
-        checkRunId: params.checkRunId,
-        postedAnnotations: confirmedCount,
-        totalAnnotations: allAnnotations.length,
-        ...(partialReason ? { safeMessage: partialReason } : {}),
-      };
-    } catch (err) {
-      const classified = classifyGitHubError(err);
-      this.logger.error(
-        `CHECK_RUN_COMPLETE_FAILED checkRunId=${params.checkRunId} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${classified.safeMessage}`
-      );
-      this.registry.unregister(params.checkRunId);
-      return {
-        status: 'failed',
-        checkRunId: params.checkRunId,
-        postedAnnotations: confirmedCount,
-        totalAnnotations: allAnnotations.length,
-        errorCode: classified.errorCode,
-        safeMessage: classified.safeMessage,
-      };
-    }
+    return executeComplete(params.signal);
   }
 
   async publishBestEffortOverloadedRun(params: {
@@ -768,7 +1043,8 @@ export class CheckRunPublisher {
   }
 
   async completeOpenRunsOnShutdown(reason: string): Promise<void> {
-    const openRuns = this.registry.claimAllOpen();
+    const claimAllRes = this.registry.claimAllOpen();
+    const openRuns = isPromiseLike(claimAllRes) ? await claimAllRes : claimAllRes;
     if (openRuns.length === 0) {
       return;
     }
@@ -791,13 +1067,13 @@ export class CheckRunPublisher {
             },
             timeoutMs: Math.min(5000, this.config.requestTimeoutMs),
           });
-          this.registry.unregister(entry.checkRunId);
+          await this.registry.unregister(entry.checkRunId);
         } catch (err) {
           const classified = classifyGitHubError(err);
           this.logger.error(
             `CHECK_RUN_COMPLETE_FAILED on shutdown checkRunId=${entry.checkRunId} delivery=${sanitizeSingleLine(entry.deliveryId, 80)}: ${classified.safeMessage}`
           );
-          this.registry.unregister(entry.checkRunId);
+          await this.registry.unregister(entry.checkRunId);
         }
       })
     );
