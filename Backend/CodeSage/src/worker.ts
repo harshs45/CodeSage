@@ -41,6 +41,9 @@ export function startWorkerEntrypoint(env: NodeJS.ProcessEnv = process.env): Wor
   return loadWorkerConfig(env);
 }
 
+export const WORKER_SHUTDOWN_SIGNALS = ['SIGINT', 'SIGBREAK', 'SIGHUP', 'SIGTERM'] as const;
+export type WorkerShutdownSignal = (typeof WORKER_SHUTDOWN_SIGNALS)[number];
+
 export interface ReviewWorkerRuntime {
   config: WorkerConfig;
   worker: Worker<ReviewJobPayload, WorkerReviewJobResult>;
@@ -49,7 +52,9 @@ export interface ReviewWorkerRuntime {
   commandConnection: Redis;
   modelLimiter: RedisModelConcurrencyLimiter;
   accountBudget: RedisGroqAccountBudget;
-  close: () => Promise<void>;
+  publishLock: RedisPublishLockManager;
+  stateStore: RedisCheckRunStateStore;
+  close: (reason?: string) => Promise<void>;
 }
 
 export async function createReviewWorkerRuntime(options: {
@@ -250,24 +255,63 @@ export async function createReviewWorkerRuntime(options: {
     }
   });
 
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) {
-      return;
+  let closePromise: Promise<void> | null = null;
+  const close = (reason = 'Worker shutdown requested.'): Promise<void> => {
+    if (closePromise) {
+      return closePromise;
     }
-    closed = true;
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
-    }
-    shutdownController.abort();
-    await worker.close().catch(() => {});
-    await publishLock.releaseAllOwned().catch(() => {});
-    await modelLimiter.releaseAllOwned().catch(() => {});
-    await accountBudget.releaseAllOwned().catch(() => {});
-    await clearWorkerHeartbeat(commandConnection, config.redis);
-    await queue.close().catch(() => {});
-    await closeRedisConnection(workerConnection, 2000);
-    await closeRedisConnection(commandConnection, 2000);
+
+    closePromise = (async () => {
+      const graceMs = Math.min(7999, Math.max(200, config.workerShutdownGraceMs));
+      const activeDrainBudgetMs = Math.max(100, Math.min(4000, Math.floor(graceMs * 0.5)));
+
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+      }
+
+      // 1. Stop taking new jobs and signal any active specialist calls to abort cleanly.
+      await worker.pause(true).catch(() => {});
+      shutdownController.abort();
+
+      // 2. Give active work a bounded slice of the <8s grace window to finish or unwind.
+      let finishedWithinDrain = false;
+      let drainTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          worker.close().then(() => {
+            finishedWithinDrain = true;
+          }),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, activeDrainBudgetMs);
+          }),
+        ]);
+      } catch {
+        // Proceed to force cleanup below
+      } finally {
+        if (drainTimer) {
+          clearTimeout(drainTimer);
+        }
+      }
+
+      if (!finishedWithinDrain) {
+        logger.error(
+          `ABANDONED IN-FLIGHT WORK: worker drain exceeded ${activeDrainBudgetMs}ms; forcing cleanup (${sanitizeSingleLine(reason, 120)})`
+        );
+        await worker.close(true).catch(() => {});
+      }
+
+      // 3. Complete any Check Runs still marked open in Redis truthfully and release all owned Redis leases.
+      await publisher.completeOpenRunsOnShutdown(reason).catch(() => {});
+      await publishLock.releaseAllOwned().catch(() => {});
+      await modelLimiter.releaseAllOwned().catch(() => {});
+      await accountBudget.releaseAllOwned().catch(() => {});
+      await clearWorkerHeartbeat(commandConnection, config.redis);
+      await queue.close().catch(() => {});
+      await closeRedisConnection(workerConnection, Math.min(1500, graceMs));
+      await closeRedisConnection(commandConnection, Math.min(1500, graceMs));
+    })();
+
+    return closePromise;
   };
 
   return {
@@ -278,8 +322,36 @@ export async function createReviewWorkerRuntime(options: {
     commandConnection,
     modelLimiter,
     accountBudget,
+    publishLock,
+    stateStore,
     close,
   };
+}
+
+export interface SignalTargetLike {
+  on(event: string, listener: () => void): unknown;
+}
+
+/**
+ * Wires one idempotent Windows-aware shutdown path to SIGINT, SIGBREAK, SIGHUP, and SIGTERM.
+ * Note: Windows Task Manager "End Task", forced console termination, or power loss skips
+ * signal handlers; BullMQ stall recovery and the orphan reconciler recover those Check Runs later.
+ */
+export function wireWorkerSignalHandlers(
+  target: SignalTargetLike,
+  onShutdownSignal: (signal: WorkerShutdownSignal) => void | Promise<void>
+): () => void {
+  let triggered = false;
+  for (const sig of WORKER_SHUTDOWN_SIGNALS) {
+    target.on(sig, () => {
+      if (triggered) {
+        return;
+      }
+      triggered = true;
+      void onShutdownSignal(sig);
+    });
+  }
+  return () => triggered;
 }
 
 async function runCli(): Promise<void> {
@@ -294,23 +366,24 @@ async function runCli(): Promise<void> {
 
   const runtime = await createReviewWorkerRuntime({ config });
   console.log(
-    `CodeSage worker started (queue=${config.redis.queueName}, redis=${redactRedisUrl(config.redis.redisUrl)}, model=${config.groqModel}, workerConcurrency=${config.workerConcurrency}, modelCallsLimit=${config.maxConcurrentModelCalls}, deadlineMs=${config.reviewDeadlineMs}, drainDelaySec=${config.workerDrainDelaySec}, stalledIntervalMs=${config.workerStalledIntervalMs}).`
+    `CodeSage worker started (queue=${config.redis.queueName}, redis=${redactRedisUrl(config.redis.redisUrl)}, model=${config.groqModel}, workerConcurrency=${config.workerConcurrency}, modelCallsLimit=${config.maxConcurrentModelCalls}, deadlineMs=${config.reviewDeadlineMs}, drainDelaySec=${config.workerDrainDelaySec}, stalledIntervalMs=${config.workerStalledIntervalMs}, shutdownGraceMs=${config.workerShutdownGraceMs}).`
   );
 
-  const onSignal = (sig: string) => {
-    console.log(`Worker received ${sig}, shutting down gracefully...`);
-    const forceTimer = setTimeout(() => process.exit(1), config.workerShutdownGraceMs);
+  wireWorkerSignalHandlers(process, async (sig) => {
+    console.log(`Worker received ${sig}, initiating Windows-aware graceful shutdown (<8s budget)...`);
+    const forceTimer = setTimeout(() => {
+      console.error(`Worker shutdown exceeded graceMs=${config.workerShutdownGraceMs}; forcing exit.`);
+      process.exit(1);
+    }, config.workerShutdownGraceMs);
     forceTimer.unref();
-    void runtime.close().finally(() => {
+
+    try {
+      await runtime.close(`Worker stopped via ${sig}`);
+    } finally {
       clearTimeout(forceTimer);
       process.exit(0);
-    });
-  };
-
-  process.on('SIGINT', () => onSignal('SIGINT'));
-  process.on('SIGTERM', () => onSignal('SIGTERM'));
-  process.on('SIGBREAK', () => onSignal('SIGBREAK'));
-  process.on('SIGHUP', () => onSignal('SIGHUP'));
+    }
+  });
 }
 
 if (require.main === module) {
