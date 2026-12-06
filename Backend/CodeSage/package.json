@@ -10,6 +10,7 @@
     "dev": "ts-node src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
+    "start:worker": "npm run build && node dist/worker.js",
     "verify:groq": "npm run build && node dist/scripts/verifyGroq.js",
     "verify:redis": "npm run build && node dist/scripts/verifyRedis.js",
     "publish:fixture": "npm run build && node dist/scripts/publishFixture.js",

@@ -106,8 +106,8 @@ test('Phase 4 Stage 1: Config keeps Phase 1-3 loadAppConfig intact while adding 
   });
   assert.equal(appConfig.githubAppId, '123');
 
-  // Non-production defaults to local WSL2 Redis URL and standard retention defaults
-  const devRedis = loadRedisQueueConfig({ NODE_ENV: 'development' });
+  // Explicit requireRedisUrl: false defaults to local WSL2 Redis URL (used by verify:redis and tests only)
+  const devRedis = loadRedisQueueConfig({ NODE_ENV: 'development' }, { requireRedisUrl: false });
   assert.equal(devRedis.redisUrl, DEFAULT_LOCAL_REDIS_URL);
   assert.equal(devRedis.queueName, DEFAULT_QUEUE_NAME);
   assert.equal(devRedis.enqueueTimeoutMs, DEFAULT_ENQUEUE_TIMEOUT_MS);
@@ -116,7 +116,8 @@ test('Phase 4 Stage 1: Config keeps Phase 1-3 loadAppConfig intact while adding 
   assert.equal(devRedis.failedJobRetentionSec, DEFAULT_FAILED_JOB_RETENTION_SEC);
   assert.equal(devRedis.failedJobMaxCount, DEFAULT_FAILED_JOB_MAX_COUNT);
 
-  // Production requires REDIS_URL explicitly (no localhost fallback)
+  // Strict default: both production and development require REDIS_URL unless opted out
+  assert.throws(() => loadRedisQueueConfig({ NODE_ENV: 'development' }), /REDIS_URL/);
   assert.throws(() => loadRedisQueueConfig({ NODE_ENV: 'production' }), /REDIS_URL/);
   assert.throws(() => loadRedisQueueConfig({}, { requireRedisUrl: true }), /REDIS_URL/);
 
@@ -143,8 +144,14 @@ test('Phase 4 Stage 1: Config keeps Phase 1-3 loadAppConfig intact while adding 
     () => loadRedisQueueConfig({ REDIS_URL: 'http://user:secret_pw@bad.example' }),
     (err: unknown) => err instanceof Error && !err.message.includes('secret_pw')
   );
-  assert.throws(() => loadRedisQueueConfig({ QUEUE_NAME: 'bad:name' }), /QUEUE_NAME/);
-  assert.throws(() => loadRedisQueueConfig({ QUEUE_PREFIX: 'bad:prefix' }), /QUEUE_PREFIX/);
+  assert.throws(
+    () => loadRedisQueueConfig({ REDIS_URL: 'redis://127.0.0.1:6379', QUEUE_NAME: 'bad:name' }),
+    /QUEUE_NAME/
+  );
+  assert.throws(
+    () => loadRedisQueueConfig({ REDIS_URL: 'redis://127.0.0.1:6379', QUEUE_PREFIX: 'bad:prefix' }),
+    /QUEUE_PREFIX/
+  );
 });
 
 test('Phase 4 Stage 1: Password redaction, TLS parsing, and worker/producer connection options behave safely', async () => {
@@ -295,7 +302,10 @@ test('Phase 4 Stage 1: Deterministic job IDs satisfy BullMQ restrictions and iso
   assert.throws(() => buildReviewJobId({ ...base, repositoryId: -1 }), ReviewJobValidationError);
   assert.throws(() => buildReviewJobId({ ...base, headSha: 'not-hex' }), ReviewJobValidationError);
 
-  const defaultOpts = buildDefaultReviewJobOptions(loadRedisQueueConfig({}), id1);
+  const defaultOpts = buildDefaultReviewJobOptions(
+    loadRedisQueueConfig({}, { requireRedisUrl: false }),
+    id1
+  );
   assert.equal(defaultOpts.jobId, id1);
   assert.equal(defaultOpts.attempts, DEFAULT_JOB_ATTEMPTS);
   assert.deepEqual(defaultOpts.backoff, {
