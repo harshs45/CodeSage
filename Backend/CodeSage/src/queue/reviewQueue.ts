@@ -9,6 +9,7 @@ import {
   RedisLogger,
 } from '../redis/connection';
 import { sanitizeSingleLine } from '../sanitizer';
+import { registerPrSupersedeHint } from './supersedeRegistry';
 
 export const REVIEW_JOB_SCHEMA_VERSION = 1 as const;
 export const REVIEW_JOB_NAME = 'review-pull-request' as const;
@@ -29,9 +30,9 @@ export interface ReviewJobPayload {
 }
 
 export type EnqueueReviewOutcome =
-  | { outcome: 'enqueued'; jobId: string }
+  | { outcome: 'enqueued'; jobId: string; supersededJobIds?: string[] }
   | { outcome: 'duplicate'; jobId: string; existingState: string }
-  | { outcome: 'requeued'; jobId: string; existingState: 'failed' }
+  | { outcome: 'requeued'; jobId: string; existingState: 'failed'; supersededJobIds?: string[] }
   | { outcome: 'ignored_completed'; jobId: string; existingState: 'completed' };
 
 export class ReviewJobValidationError extends Error {
@@ -306,12 +307,55 @@ async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promis
   }
 }
 
+async function invalidateOlderPendingJobs(
+  handle: Pick<ReviewQueueHandle, 'queue' | 'config'> & { connection?: Redis },
+  payload: ReviewJobPayload,
+  jobId: string
+): Promise<string[]> {
+  const redis = handle.connection;
+  if (!redis) {
+    return [];
+  }
+
+  const registration = await registerPrSupersedeHint(
+    redis,
+    handle.config,
+    {
+      installationId: payload.installationId,
+      repositoryId: payload.repositoryId,
+      pullRequestNumber: payload.pullRequestNumber,
+    },
+    payload.headSha,
+    jobId
+  );
+
+  const removedJobIds: string[] = [];
+  for (const staleJobId of registration.stalePendingJobIds) {
+    try {
+      const staleJob = await handle.queue.getJob(staleJobId);
+      if (!staleJob) {
+        continue;
+      }
+      const state = await staleJob.getState();
+      // Only remove waiting/delayed/prioritized jobs; active jobs check GitHub head SHA authoritatively.
+      if (state === 'waiting' || state === 'delayed' || state === 'prioritized') {
+        await staleJob.remove();
+        removedJobIds.push(staleJobId);
+      }
+    } catch {
+      // Ignore if job transitioned to active concurrently; worker's authoritative GitHub check handles it.
+    }
+  }
+
+  return removedJobIds;
+}
+
 /**
  * Validates and safely enqueues a review job with deterministic identity, duplicate/completed
- * deduplication, failed-job recovery, and fail-fast Redis timeout handling.
+ * deduplication, failed-job recovery, PR supersede hint updates, and fail-fast Redis timeout handling.
  */
 export async function enqueueReviewJob(
-  handle: Pick<ReviewQueueHandle, 'queue' | 'config'>,
+  handle: Pick<ReviewQueueHandle, 'queue' | 'config'> & { connection?: Redis },
   rawPayload: unknown
 ): Promise<EnqueueReviewOutcome> {
   const payload = validateReviewJobPayload(rawPayload);
@@ -332,7 +376,13 @@ export async function enqueueReviewJob(
           await existing.remove().catch(() => {});
           await handle.queue.add(REVIEW_JOB_NAME, payload, jobOpts);
         }
-        return { outcome: 'requeued', jobId, existingState: 'failed' };
+        const supersededJobIds = await invalidateOlderPendingJobs(handle, payload, jobId);
+        return {
+          outcome: 'requeued',
+          jobId,
+          existingState: 'failed',
+          ...(supersededJobIds.length > 0 ? { supersededJobIds } : {}),
+        };
       }
       if (
         state === 'waiting' ||
@@ -346,7 +396,12 @@ export async function enqueueReviewJob(
     }
 
     await handle.queue.add(REVIEW_JOB_NAME, payload, jobOpts);
-    return { outcome: 'enqueued', jobId };
+    const supersededJobIds = await invalidateOlderPendingJobs(handle, payload, jobId);
+    return {
+      outcome: 'enqueued',
+      jobId,
+      ...(supersededJobIds.length > 0 ? { supersededJobIds } : {}),
+    };
   };
 
   try {
