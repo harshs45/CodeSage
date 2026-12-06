@@ -498,9 +498,7 @@ test('dist/server.js starts cleanly with valid test env, serves /health, and rej
       PORT: String(testPort),
       GITHUB_WEBHOOK_SECRET: 'local-e2e-test-secret',
       GITHUB_APP_ID: '4737427',
-      GITHUB_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----\\nTEST\\n-----END RSA PRIVATE KEY-----',
-      GROQ_API_KEY: 'gsk_local_e2e_test_only',
-      GROQ_MODEL: 'test-model',
+      REDIS_URL: 'redis://127.0.0.1:6379',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

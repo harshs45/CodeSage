@@ -1,67 +1,22 @@
 import 'dotenv/config';
-import { loadAppConfig } from './config';
-import { createGitHubClients } from './github';
 import { createApp } from './app';
-import { createGlobalModelLimiter } from './reviewer/concurrencyLimiter';
-import { createDefaultGroqClient, runPullRequestReview } from './reviewer/reviewAgent';
-import { ReviewInput, ReviewResult } from './types';
+import { loadApiConfig } from './config';
+import { createReviewQueue } from './queue/reviewQueue';
+import { redactRedisUrl } from './redis/connection';
 
 function startServer(): void {
-  const config = loadAppConfig(process.env);
+  const config = loadApiConfig(process.env);
 
-  // Startup must never depend on Groq or GitHub reachability; log non-secret config summary only.
+  // Startup must never fail if Redis is temporarily unreachable or build Groq/GitHub private key clients.
   console.log(
-    `CodeSage starting (port=${config.port}, appId=${config.githubAppId}, model=${config.groqModel}, maxConcurrent=${config.maxConcurrentReviews}, checkRunEnabled=${config.checkRunEnabled})`
+    `CodeSage API starting (port=${config.port}, appId=${config.githubAppId}, queue=${config.redis.queueName}, redis=${redactRedisUrl(config.redis.redisUrl)})`
   );
 
-  const { prClient, checksClient } = createGitHubClients({
-    appId: config.githubAppId,
-    privateKey: config.githubPrivateKey,
-  });
-
-  const groqClient = createDefaultGroqClient(config.groqApiKey);
-  const modelLimiter = createGlobalModelLimiter(config.maxConcurrentModelCalls, {
-    logger: console,
-  });
-
+  const queueHandle = createReviewQueue(config.redis, { logger: console });
   const codeSageApp = createApp({
     config,
-    githubClient: prClient,
-    checksClient: config.checkRunEnabled ? checksClient : undefined,
-    reviewer: {
-      review(
-        input: ReviewInput,
-        headSha: string,
-        options?: { hitFileListingCap?: boolean; signal?: AbortSignal }
-      ): Promise<ReviewResult> {
-        return runPullRequestReview(input, {
-          headSha,
-          hitFileListingCap: options?.hitFileListingCap,
-          signal: options?.signal,
-          client: groqClient,
-          modelLimiter,
-          config: {
-            model: config.groqModel,
-            useJsonMode: config.groqUseJsonMode,
-            maxFilesPerReview: config.maxFilesPerReview,
-            maxCharsPerPatch: config.maxCharsPerPatch,
-            maxTotalCharsPerReview: config.maxTotalCharsPerReview,
-            maxUserPromptCharsPerRequest: config.maxUserPromptCharsPerRequest,
-            maxFilesPerRequest: config.maxFilesPerRequest,
-            maxRequestsPerReview: config.maxRequestsPerReview,
-            maxConcurrentModelCalls: config.maxConcurrentModelCalls,
-            maxReviewTokenBudget: config.maxReviewTokenBudget,
-            maxReviewCostUsd: config.maxReviewCostUsd,
-            modelInputCostPer1MTokens: config.modelInputCostPer1MTokens,
-            modelOutputCostPer1MTokens: config.modelOutputCostPer1MTokens,
-            maxModelOutputTokens: config.maxModelOutputTokens,
-            requestTimeoutMs: config.groqRequestTimeoutMs,
-            reviewDeadlineMs: config.reviewDeadlineMs,
-            logger: console,
-          },
-        });
-      },
-    },
+    queueHandle,
+    logger: console,
   });
 
   const server = codeSageApp.app.listen(config.port, () => {

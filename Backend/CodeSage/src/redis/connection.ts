@@ -102,11 +102,13 @@ export function createRedisProducerConnection(options: {
   redisUrl: string;
   enqueueTimeoutMs?: number;
   maxConnectAttempts?: number;
+  reconnectForever?: boolean;
   lazyConnect?: boolean;
   logger?: RedisLogger;
 }): Redis {
   const timeoutMs = Math.max(250, Math.min(options.enqueueTimeoutMs ?? 3000, 9000));
-  const maxAttempts = Math.max(1, options.maxConnectAttempts ?? 2);
+  const maxAttempts = options.maxConnectAttempts;
+  const reconnectForever = options.reconnectForever ?? (maxAttempts === undefined);
   const baseOpts = parseRedisConnectionOptions(options.redisUrl);
 
   const client = new Redis({
@@ -117,10 +119,10 @@ export function createRedisProducerConnection(options: {
     commandTimeout: timeoutMs,
     ...(options.lazyConnect !== undefined ? { lazyConnect: options.lazyConnect } : {}),
     retryStrategy(times: number): number | null {
-      if (times > maxAttempts) {
+      if (!reconnectForever && maxAttempts !== undefined && times > maxAttempts) {
         return null;
       }
-      return Math.min(times * 100, 500);
+      return Math.min(times * 150, 3000);
     },
   });
 

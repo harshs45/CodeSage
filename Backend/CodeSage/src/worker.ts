@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import 'dotenv/config';
 import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
@@ -24,6 +25,7 @@ import {
   redactRedisUrl,
 } from './redis/connection';
 import { RedisGroqAccountBudget } from './redis/groqBudget';
+import { clearWorkerHeartbeat, writeWorkerHeartbeat } from './redis/heartbeat';
 import { RedisModelConcurrencyLimiter } from './redis/modelSemaphore';
 import { RedisCheckRunStateStore, RedisPublishLockManager } from './redis/publishState';
 import { createDefaultGroqClient, GroqCompletionClient } from './reviewer/baseReviewer';
@@ -56,6 +58,7 @@ export async function createReviewWorkerRuntime(options: {
   checksClient?: GitHubChecksClient;
   groqClient?: GroqCompletionClient;
   enableReconcilerScheduler?: boolean;
+  enableHeartbeat?: boolean;
   logger?: WorkerLogger;
 }): Promise<ReviewWorkerRuntime> {
   const { config } = options;
@@ -137,6 +140,29 @@ export async function createReviewWorkerRuntime(options: {
   });
 
   const shutdownController = new AbortController();
+  const workerInstanceId = `worker_${crypto.randomUUID().slice(0, 8)}`;
+
+  if (options.enableHeartbeat !== false) {
+    await writeWorkerHeartbeat(
+      commandConnection,
+      config.redis,
+      workerInstanceId,
+      config.workerHeartbeatTtlSec
+    ).catch(() => {});
+  }
+  const heartbeatIntervalMs = Math.max(5000, Math.floor((config.workerHeartbeatTtlSec * 1000) / 2));
+  const heartbeatTimer =
+    options.enableHeartbeat !== false
+      ? setInterval(() => {
+          void writeWorkerHeartbeat(
+            commandConnection,
+            config.redis,
+            workerInstanceId,
+            config.workerHeartbeatTtlSec
+          ).catch(() => {});
+        }, heartbeatIntervalMs)
+      : undefined;
+  heartbeatTimer?.unref();
 
   const deps: WorkerJobDependencies = {
     config,
@@ -230,11 +256,15 @@ export async function createReviewWorkerRuntime(options: {
       return;
     }
     closed = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+    }
     shutdownController.abort();
     await worker.close().catch(() => {});
     await publishLock.releaseAllOwned().catch(() => {});
     await modelLimiter.releaseAllOwned().catch(() => {});
     await accountBudget.releaseAllOwned().catch(() => {});
+    await clearWorkerHeartbeat(commandConnection, config.redis);
     await queue.close().catch(() => {});
     await closeRedisConnection(workerConnection, 2000);
     await closeRedisConnection(commandConnection, 2000);

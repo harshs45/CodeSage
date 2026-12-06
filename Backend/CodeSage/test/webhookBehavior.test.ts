@@ -6,53 +6,18 @@ import {
   sendSignedWebhook,
   startTestServer,
 } from './helpers/replay';
-import { ReviewResult } from '../src/types';
+import { QueueUnavailableError } from '../src/queue/reviewQueue';
 import { InProcessReviewScheduler } from '../src/webhook/reviewScheduler';
-
-function emptySuccess(headSha: string, model: string): ReviewResult {
-  return {
-    status: 'success',
-    headSha,
-    findings: [],
-    unanchored: [],
-    skippedFiles: [],
-    coverage: {
-      status: 'FULL',
-      filesReceived: 0,
-      filesReviewed: 0,
-      filesExcludedByPolicy: 0,
-      filesSkippedByLimits: 0,
-      filesTruncated: 0,
-      unparseableFiles: 0,
-      hitFileListingCap: false,
-      reasons: [],
-    },
-    model,
-  };
-}
 
 test('Webhook filters events, unsupported actions, and drafts; processes all 4 supported actions', async () => {
   const config = createTestConfig();
-  const processedActions: string[] = [];
+  const queuedShas: string[] = [];
 
   const server = await startTestServer({
     config,
-    githubClient: {
-      async fetchPullRequestData(params) {
-        return {
-          status: 'ok',
-          headSha: params.expectedHeadSha,
-          title: 'PR',
-          files: [],
-          hitFileListingCap: false,
-        };
-      },
-    },
-    reviewer: {
-      async review(_input, headSha) {
-        processedActions.push(headSha);
-        return emptySuccess(headSha, config.groqModel);
-      },
+    enqueueFn: async (payload) => {
+      queuedShas.push(payload.headSha);
+      return { outcome: 'enqueued', jobId: `j_${payload.headSha}` };
     },
     logger: { log: () => {}, error: () => {} },
   });
@@ -72,7 +37,7 @@ test('Webhook filters events, unsupported actions, and drafts; processes all 4 s
     // Unsupported PR action ignored
     const closedRes = await sendSignedWebhook({
       baseUrl: server.baseUrl,
-      rawBody: JSON.stringify(buildPullRequestPayload({ action: 'closed', headSha: 'sha-closed' })),
+      rawBody: JSON.stringify(buildPullRequestPayload({ action: 'closed', headSha: '1'.repeat(40) })),
       secret: config.githubWebhookSecret,
       event: 'pull_request',
       deliveryId: 'd-closed',
@@ -84,7 +49,7 @@ test('Webhook filters events, unsupported actions, and drafts; processes all 4 s
     const draftRes = await sendSignedWebhook({
       baseUrl: server.baseUrl,
       rawBody: JSON.stringify(
-        buildPullRequestPayload({ action: 'opened', draft: true, headSha: 'sha-draft' })
+        buildPullRequestPayload({ action: 'opened', draft: true, headSha: '2'.repeat(40) })
       ),
       secret: config.githubWebhookSecret,
       event: 'pull_request',
@@ -94,10 +59,16 @@ test('Webhook filters events, unsupported actions, and drafts; processes all 4 s
     assert.deepEqual((draftRes.body as { status: string }).status, 'ignored');
 
     // Supported actions processed
-    for (const action of ['opened', 'synchronize', 'reopened', 'ready_for_review']) {
+    const actionShas: Record<string, string> = {
+      opened: 'a'.repeat(40),
+      synchronize: 'b'.repeat(40),
+      reopened: 'c'.repeat(40),
+      ready_for_review: 'd'.repeat(40),
+    };
+    for (const [action, sha] of Object.entries(actionShas)) {
       const res = await sendSignedWebhook({
         baseUrl: server.baseUrl,
-        rawBody: JSON.stringify(buildPullRequestPayload({ action, headSha: `sha-${action}` })),
+        rawBody: JSON.stringify(buildPullRequestPayload({ action, headSha: sha })),
         secret: config.githubWebhookSecret,
         event: 'pull_request',
         deliveryId: `d-${action}`,
@@ -106,55 +77,37 @@ test('Webhook filters events, unsupported actions, and drafts; processes all 4 s
       assert.equal((res.body as { status: string }).status, 'accepted');
     }
 
-    await new Promise((r) => setTimeout(r, 80));
-    assert.deepEqual(processedActions.sort(), [
-      'sha-opened',
-      'sha-ready_for_review',
-      'sha-reopened',
-      'sha-synchronize',
-    ]);
+    assert.deepEqual(queuedShas.sort(), Object.values(actionShas).sort());
   } finally {
     await server.close();
   }
 });
 
-test('Webhook deduplicates delivery IDs and allows retrying a failed delivery', async () => {
+test('Webhook deduplicates delivery IDs and allows retrying a failed enqueue', async () => {
   const config = createTestConfig();
   let attempt = 0;
+  let seenSuccess = false;
 
   const server = await startTestServer({
     config,
-    githubClient: {
-      async fetchPullRequestData(params) {
-        return {
-          status: 'ok',
-          headSha: params.expectedHeadSha,
-          title: 'PR',
-          files: [],
-          hitFileListingCap: false,
-        };
-      },
-    },
-    reviewer: {
-      async review(_input, headSha) {
-        attempt++;
-        if (attempt === 1) {
-          return {
-            status: 'failed',
-            errorCode: 'PROVIDER_ERROR',
-            safeMessage: 'Simulated transient failure',
-          };
-        }
-        return emptySuccess(headSha, config.groqModel);
-      },
+    enqueueFn: async () => {
+      attempt++;
+      if (attempt === 1) {
+        throw new QueueUnavailableError('Redis unreachable during enqueue');
+      }
+      if (!seenSuccess) {
+        seenSuccess = true;
+        return { outcome: 'enqueued', jobId: 'job-retry-1' };
+      }
+      return { outcome: 'duplicate', jobId: 'job-retry-1', existingState: 'waiting' };
     },
     logger: { log: () => {}, error: () => {} },
   });
 
   try {
-    const body = JSON.stringify(buildPullRequestPayload({ headSha: 'sha-retry' }));
+    const body = JSON.stringify(buildPullRequestPayload({ headSha: 'e'.repeat(40) }));
 
-    // Attempt 1 fails -> key released
+    // Attempt 1 fails -> returns 503 and delivery is NOT recorded
     const first = await sendSignedWebhook({
       baseUrl: server.baseUrl,
       rawBody: body,
@@ -162,10 +115,7 @@ test('Webhook deduplicates delivery IDs and allows retrying a failed delivery', 
       event: 'pull_request',
       deliveryId: 'same-delivery-1',
     });
-    assert.equal(first.status, 202);
-    assert.equal((first.body as { status: string }).status, 'accepted');
-
-    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(first.status, 503);
     assert.equal(attempt, 1);
 
     // Redelivery of same delivery ID retries and succeeds!
@@ -178,11 +128,9 @@ test('Webhook deduplicates delivery IDs and allows retrying a failed delivery', 
     });
     assert.equal(retry.status, 202);
     assert.equal((retry.body as { status: string }).status, 'accepted');
-
-    await new Promise((r) => setTimeout(r, 50));
     assert.equal(attempt, 2);
 
-    // Redelivery after success is ignored as duplicate
+    // Redelivery after enqueue is ignored as duplicate
     const dup = await sendSignedWebhook({
       baseUrl: server.baseUrl,
       rawBody: body,
@@ -192,125 +140,53 @@ test('Webhook deduplicates delivery IDs and allows retrying a failed delivery', 
     });
     assert.equal(dup.status, 202);
     assert.equal((dup.body as { status: string }).status, 'duplicate');
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(attempt, 2);
+    assert.equal(attempt, 3);
   } finally {
     await server.close();
   }
 });
 
-test('Webhook returns promptly while AI is slow, caps concurrency, logs overflow, and supersedes stale SHA', async () => {
-  const config = createTestConfig({ maxConcurrentReviews: 1, maxQueuedReviews: 1 });
+test('Webhook returns 202 promptly while no worker is running', async () => {
+  const config = createTestConfig();
   const logs: string[] = [];
-  const errors: string[] = [];
-  const reviewedShas: string[] = [];
-
-  let releaseFirst!: () => void;
-  const firstGate = new Promise<void>((resolve) => {
-    releaseFirst = resolve;
-  });
 
   const server = await startTestServer({
     config,
-    githubClient: {
-      async fetchPullRequestData(params) {
-        return {
-          status: 'ok',
-          headSha: params.expectedHeadSha,
-          title: 'PR',
-          files: [],
-          hitFileListingCap: false,
-        };
-      },
-    },
-    reviewer: {
-      async review(_input, headSha) {
-        if (headSha === 'sha-1') {
-          await firstGate;
-        }
-        reviewedShas.push(headSha);
-        return emptySuccess(headSha, config.groqModel);
-      },
-    },
+    enqueueFn: async (payload) => ({
+      outcome: 'enqueued',
+      jobId: `job_${payload.pullRequestNumber}`,
+    }),
     logger: {
       log: (msg) => logs.push(msg),
-      error: (msg) => errors.push(msg),
+      error: () => {},
     },
   });
 
   try {
     const startMs = Date.now();
-    // 1. Starts immediately and blocks on gate
-    const r1 = await sendSignedWebhook({
+    const res = await sendSignedWebhook({
       baseUrl: server.baseUrl,
-      rawBody: JSON.stringify(buildPullRequestPayload({ pullNumber: 7, headSha: 'sha-1' })),
+      rawBody: JSON.stringify(buildPullRequestPayload({ pullNumber: 7, headSha: 'f'.repeat(40) })),
       secret: config.githubWebhookSecret,
       event: 'pull_request',
-      deliveryId: 'd-1',
+      deliveryId: 'd-fast',
     });
-    assert.equal(r1.status, 202);
-    assert.ok(Date.now() - startMs < 1000, 'Webhook must return 202 promptly without waiting for AI');
-
-    // 2. Queued (maxQueuedReviews = 1), same PR with sha-2
-    const r2 = await sendSignedWebhook({
-      baseUrl: server.baseUrl,
-      rawBody: JSON.stringify(buildPullRequestPayload({ pullNumber: 7, headSha: 'sha-2' })),
-      secret: config.githubWebhookSecret,
-      event: 'pull_request',
-      deliveryId: 'd-2',
-    });
-    assert.equal(r2.status, 202);
-
-    // 3. Rapid push sha-3 on SAME PR replaces queued sha-2 in-place (supersedes sha-2)
-    const r3 = await sendSignedWebhook({
-      baseUrl: server.baseUrl,
-      rawBody: JSON.stringify(buildPullRequestPayload({ pullNumber: 7, headSha: 'sha-3' })),
-      secret: config.githubWebhookSecret,
-      event: 'pull_request',
-      deliveryId: 'd-3',
-    });
-    assert.equal(r3.status, 202);
-    assert.equal((r3.body as { status: string }).status, 'accepted');
-
-    // 4. Different PR (#8) overflows queue (active=1, queued=1 -> overloaded)
-    const r4 = await sendSignedWebhook({
-      baseUrl: server.baseUrl,
-      rawBody: JSON.stringify(buildPullRequestPayload({ pullNumber: 8, headSha: 'sha-other-pr' })),
-      secret: config.githubWebhookSecret,
-      event: 'pull_request',
-      deliveryId: 'd-4',
-    });
-    assert.equal(r4.status, 202);
-    assert.equal((r4.body as { status: string }).status, 'overloaded');
-
-    releaseFirst();
-    await new Promise((r) => setTimeout(r, 80));
-
-    // sha-1 finished (labeled superseded by sha-3), sha-2 was superseded in queue, sha-3 ran, PR #8 hit overload
-    assert.deepEqual(reviewedShas, ['sha-1', 'sha-3']);
-    assert.ok(logs.some((m) => m.includes('REVIEW SKIPPED: overloaded')));
-    assert.ok(logs.some((m) => m.includes('SUPERSEDED')));
-    assert.ok(logs.some((m) => m.includes('Superseded: YES (newer SHA: sha-3)')));
+    assert.equal(res.status, 202);
+    assert.ok(Date.now() - startMs < 1000, 'Webhook must return 202 promptly without waiting for worker');
+    assert.ok(logs.some((m) => m.includes('Webhook queued')));
   } finally {
     await server.close();
   }
 });
 
-test('Background unexpected exception is caught and logged safely without crashing', async () => {
+test('Enqueue error returns 503 with sanitized log without crashing server', async () => {
   const config = createTestConfig();
   const errors: string[] = [];
 
   const server = await startTestServer({
     config,
-    githubClient: {
-      async fetchPullRequestData() {
-        throw new Error('Unexpected GitHub client crash');
-      },
-    },
-    reviewer: {
-      async review() {
-        throw new Error('Should not reach reviewer');
-      },
+    enqueueFn: async () => {
+      throw new QueueUnavailableError('ECONNREFUSED redis://default:secret_pw@127.0.0.1:6379');
     },
     logger: {
       log: () => {},
@@ -321,15 +197,17 @@ test('Background unexpected exception is caught and logged safely without crashi
   try {
     const res = await sendSignedWebhook({
       baseUrl: server.baseUrl,
-      rawBody: JSON.stringify(buildPullRequestPayload({ headSha: 'sha-crash' })),
+      rawBody: JSON.stringify(buildPullRequestPayload({ headSha: '9'.repeat(40) })),
       secret: config.githubWebhookSecret,
       event: 'pull_request',
-      deliveryId: 'd-crash',
+      deliveryId: 'd-err',
     });
-    assert.equal(res.status, 202);
-
-    await new Promise((r) => setTimeout(r, 50));
-    assert.ok(errors.some((e) => e.includes('REVIEW FAILED:') && e.includes('UNEXPECTED_ERROR')));
+    assert.equal(res.status, 503);
+    assert.ok(errors.some((e) => e.includes('WEBHOOK_ENQUEUE_UNAVAILABLE')));
+    assert.equal(
+      errors.some((e) => e.includes('secret_pw')),
+      false
+    );
   } finally {
     await server.close();
   }

@@ -4,9 +4,9 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import {
   buildPullRequestPayload,
-  createTestConfig,
+  createLegacyTestConfig as createTestConfig,
   sendSignedWebhook,
-  startTestServer,
+  startPhase2TestServer as startTestServer,
 } from './helpers/replay';
 import { GitHubChecksClient, RemoteCheckRun } from '../src/github';
 import { ReviewResult } from '../src/types';

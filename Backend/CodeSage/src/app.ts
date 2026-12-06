@@ -1,46 +1,43 @@
 import express, { NextFunction, Request, Response } from 'express';
+import { ApiConfig } from './config';
 import {
-  buildCheckOutput,
-  buildInterruptedCheckOutput,
-  buildSupersededCheckOutput,
-} from './checks/checkOutputBuilder';
-import { CheckRunPublisher, OpenCheckRunRegistry } from './checks/checkRunPublisher';
-import { AppConfig } from './config';
-import { GitHubChecksClient, GitHubPullRequestClient } from './github';
-import { formatReviewLogBlock } from './logging/reviewLogger';
+  enqueueReviewJob,
+  EnqueueReviewOutcome,
+  QueueUnavailableError,
+  REVIEW_JOB_SCHEMA_VERSION,
+  ReviewJobPayload,
+  ReviewQueueHandle,
+} from './queue/reviewQueue';
+import { readWorkerHeartbeatStatus } from './redis/heartbeat';
+import { redactRedisUrl } from './redis/connection';
 import { sanitizeSingleLine } from './sanitizer';
-import { CheckPublishOutcome, ReviewInput, ReviewResult } from './types';
-import { DeliveryDedupeCache } from './webhook/deliveryCache';
 import { validateWebhookRequest } from './webhook/payloadValidator';
-import { InProcessReviewScheduler } from './webhook/reviewScheduler';
 import { verifyGitHubSignature, WEBHOOK_BODY_LIMIT } from './webhook/verifySignature';
-
-export interface ReviewRunner {
-  review(
-    input: ReviewInput,
-    headSha: string,
-    options?: { hitFileListingCap?: boolean; signal?: AbortSignal }
-  ): Promise<ReviewResult>;
-}
 
 export interface AppLogger {
   log: (message: string) => void;
   error: (message: string) => void;
 }
 
+export interface ReadinessStatus {
+  ready: boolean;
+  redis: 'connected' | 'unavailable';
+  worker: 'online' | 'offline';
+}
+
 export interface AppDependencies {
-  config: AppConfig;
-  githubClient: GitHubPullRequestClient;
-  checksClient?: GitHubChecksClient;
-  reviewer: ReviewRunner;
+  config: ApiConfig;
+  queueHandle?: ReviewQueueHandle;
+  enqueueFn?: (payload: ReviewJobPayload) => Promise<EnqueueReviewOutcome>;
+  readinessCheckFn?: () => Promise<ReadinessStatus>;
+  closeQueueFn?: () => Promise<void>;
   logger?: AppLogger;
-  nowFn?: () => number;
 }
 
 export interface CodeSageApp {
   app: express.Express;
   shutdown: () => Promise<void>;
-  getSchedulerState: () => { active: number; queued: number };
+  getInFlightCount: () => number;
 }
 
 interface RawBodyError extends Error {
@@ -57,52 +54,89 @@ function isBodyTooLargeError(err: unknown): boolean {
   return e.status === 413 || e.statusCode === 413 || e.type === 'entity.too.large';
 }
 
+async function pingWithTimeout(
+  queueHandle: ReviewQueueHandle,
+  timeoutMs: number
+): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const result = await Promise.race([
+      queueHandle.connection.ping(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Redis ping timeout')), timeoutMs);
+      }),
+    ]);
+    return String(result).trim().toUpperCase() === 'PONG';
+  } catch {
+    return false;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export function createApp(deps: AppDependencies): CodeSageApp {
   const logger = deps.logger ?? console;
   const app = express();
+  const inFlightEnqueues = new Set<Promise<unknown>>();
+  let shuttingDown = false;
 
-  // Health endpoint must remain fast and must never call GitHub or Groq.
+  const enqueueReview =
+    deps.enqueueFn ??
+    (async (payload: ReviewJobPayload) => {
+      if (!deps.queueHandle) {
+        throw new QueueUnavailableError('Review queue not initialized.');
+      }
+      return enqueueReviewJob(deps.queueHandle, payload);
+    });
+
+  const checkReadiness =
+    deps.readinessCheckFn ??
+    (async (): Promise<ReadinessStatus> => {
+      if (!deps.queueHandle || shuttingDown) {
+        return { ready: false, redis: 'unavailable', worker: 'offline' };
+      }
+      const redisOk = await pingWithTimeout(deps.queueHandle, deps.config.readyCheckTimeoutMs);
+      if (!redisOk) {
+        return { ready: false, redis: 'unavailable', worker: 'offline' };
+      }
+      const worker = await readWorkerHeartbeatStatus(deps.queueHandle.connection, deps.config.redis);
+      return { ready: true, redis: 'connected', worker };
+    });
+
+  // Liveness endpoint must remain fast and never touch Redis, Groq, or GitHub.
   app.get('/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok' });
   });
 
-  const deliveryCache = new DeliveryDedupeCache({
-    ttlMs: deps.config.deliveryCacheTtlMs,
-    maxSize: deps.config.deliveryCacheMaxSize,
-    nowFn: deps.nowFn,
-  });
-
-  const openRunRegistry = new OpenCheckRunRegistry();
-  const checksEnabled = deps.config.checkRunEnabled && deps.checksClient !== undefined;
-  const publisher = checksEnabled
-    ? new CheckRunPublisher({
-        checksClient: deps.checksClient!,
-        registry: openRunRegistry,
-        logger,
-        config: {
-          appId: deps.config.githubAppId,
-          checkRunName: deps.config.checkRunName,
-          requestTimeoutMs: deps.config.checkRunRequestTimeoutMs,
-          publishBudgetMs: deps.config.checkRunPublishBudgetMs,
-          nowFn: deps.nowFn,
-        },
-      })
-    : null;
-
-  const scheduler = new InProcessReviewScheduler({
-    maxConcurrent: deps.config.maxConcurrentReviews,
-    maxQueued: deps.config.maxQueuedReviews,
-    logger,
-    onBeforeShutdownCompletion: publisher
-      ? () => publisher.completeOpenRunsOnShutdown('Server shutting down')
-      : undefined,
+  // Readiness endpoint checks Redis connectivity plus informational worker heartbeat.
+  app.get('/ready', async (_req: Request, res: Response) => {
+    if (shuttingDown) {
+      return res.status(503).json({ status: 'not_ready', redis: 'unavailable', worker: 'offline' });
+    }
+    const status = await checkReadiness().catch(
+      (): ReadinessStatus => ({ ready: false, redis: 'unavailable', worker: 'offline' })
+    );
+    if (!status.ready) {
+      return res.status(503).json({
+        status: 'not_ready',
+        redis: status.redis,
+        worker: status.worker,
+      });
+    }
+    return res.status(200).json({
+      status: 'ready',
+      redis: status.redis,
+      worker: status.worker,
+    });
   });
 
   // Capture exact raw request bytes on the webhook route before any JSON parsing.
   app.post(
     '/webhook/github',
     express.raw({ type: 'application/json', limit: WEBHOOK_BODY_LIMIT }),
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       const signatureHeader = req.headers['x-hub-signature-256'];
 
       if (!Buffer.isBuffer(req.body)) {
@@ -158,328 +192,63 @@ export function createApp(deps: AppDependencies): CodeSageApp {
       }
 
       const { data } = validation;
-      const prKey = `${data.owner}/${data.repo}#${data.pullNumber}`;
-
-      if (!deliveryCache.tryAcquire(data.deliveryId)) {
-        const existingState = deliveryCache.getState(data.deliveryId) ?? 'unknown';
-        logger.log(
-          `Duplicate delivery skipped (delivery=${sanitizeSingleLine(data.deliveryId, 80)}, state=${existingState}, pr=${sanitizeSingleLine(prKey, 150)})`
-        );
-        return res.status(202).json({ status: 'duplicate', deliveryId: data.deliveryId });
+      if (typeof data.repoId !== 'number' || !Number.isSafeInteger(data.repoId) || data.repoId < 1) {
+        return res.status(400).json({ error: 'Missing numeric repository.id in pull_request payload.' });
       }
 
-      const enqueueOutcome = scheduler.enqueue({
-        deliveryId: data.deliveryId,
-        prKey,
-        headSha: data.headSha,
-        onSupersededBeforeStart: (latestSha) => {
-          logger.log(
-            `Review skipped before start (SUPERSEDED by ${sanitizeSingleLine(latestSha, 40)}, pr=${sanitizeSingleLine(prKey, 150)}, delivery=${sanitizeSingleLine(data.deliveryId, 80)})`
-          );
-          deliveryCache.markDone(data.deliveryId);
-        },
-        onOverloaded: () => {
-          deliveryCache.releaseFailed(data.deliveryId);
-          if (publisher) {
-            void publisher.publishBestEffortOverloadedRun({
-              installationId: data.installationId,
-              owner: data.owner,
-              repo: data.repo,
-              repoId: data.repoId,
-              pullNumber: data.pullNumber,
-              headSha: data.headSha,
-              deliveryId: data.deliveryId,
-            });
-          }
-        },
-        onAbandoned: () => {
-          deliveryCache.releaseFailed(data.deliveryId);
-        },
-        run: async (ctx) => {
-          const startedAt = Date.now();
-          let activeCheckRunId: number | null = null;
-
-          const finishOpenCheckRun = async (
-            output: ReturnType<typeof buildCheckOutput>,
-            reviewResult?: ReviewResult
-          ): Promise<CheckPublishOutcome | null> => {
-            if (!publisher || activeCheckRunId === null) {
-              return null;
-            }
-            const runId = activeCheckRunId;
-            activeCheckRunId = null;
-            return publisher.completeCheckRun({
-              checkRunId: runId,
-              installationId: data.installationId,
-              owner: data.owner,
-              repo: data.repo,
-              deliveryId: data.deliveryId,
-              output,
-              reviewResult,
-              outputContext: {
-                headSha: data.headSha,
-                model: deps.config.groqModel,
-                durationMs: Date.now() - startedAt,
-                maxAnnotations: deps.config.maxAnnotationsPerRun,
-              },
-            });
-          };
-
-          try {
-            if (ctx.isSuperseded()) {
-              deliveryCache.markDone(data.deliveryId);
-              return;
-            }
-            if (ctx.signal.aborted) {
-              deliveryCache.releaseFailed(data.deliveryId);
-              return;
-            }
-
-            if (publisher) {
-              const startOutcome = await publisher.prepareAndStartCheckRun({
-                installationId: data.installationId,
-                owner: data.owner,
-                repo: data.repo,
-                repoId: data.repoId,
-                pullNumber: data.pullNumber,
-                headSha: data.headSha,
-                deliveryId: data.deliveryId,
-                isFork: data.isFork,
-                signal: ctx.signal,
-              });
-
-              if (startOutcome.status === 'already_reviewed') {
-                deliveryCache.markDone(data.deliveryId);
-                return;
-              }
-              if (startOutcome.status === 'aborted') {
-                if (ctx.isSuperseded()) {
-                  deliveryCache.markDone(data.deliveryId);
-                } else {
-                  deliveryCache.releaseFailed(data.deliveryId);
-                }
-                return;
-              }
-              if (startOutcome.status !== 'created') {
-                deliveryCache.releaseFailed(data.deliveryId);
-                return;
-              }
-
-              activeCheckRunId = startOutcome.checkRunId;
-            }
-
-            if (ctx.isSuperseded() || ctx.signal.aborted) {
-              if (ctx.isSuperseded()) {
-                await finishOpenCheckRun(
-                  buildSupersededCheckOutput({
-                    oldSha: data.headSha,
-                    newerSha: ctx.getLatestSha() ?? 'newer',
-                  })
-                );
-                deliveryCache.markDone(data.deliveryId);
-              } else {
-                await finishOpenCheckRun(
-                  buildInterruptedCheckOutput('Server shutting down')
-                );
-                deliveryCache.releaseFailed(data.deliveryId);
-              }
-              return;
-            }
-
-            const fetchResult = await deps.githubClient.fetchPullRequestData({
-              installationId: data.installationId,
-              owner: data.owner,
-              repo: data.repo,
-              pullNumber: data.pullNumber,
-              expectedHeadSha: data.headSha,
-              signal: ctx.signal,
-            });
-
-            if (fetchResult.status === 'superseded' || ctx.isSuperseded()) {
-              const newerSha =
-                fetchResult.status === 'superseded'
-                  ? fetchResult.latestHeadSha
-                  : ctx.getLatestSha() ?? 'newer';
-              logger.log(
-                `SUPERSEDED during GitHub fetch for ${sanitizeSingleLine(prKey, 150)} expected=${sanitizeSingleLine(data.headSha, 40)} actual=${sanitizeSingleLine(newerSha, 40)} (delivery=${sanitizeSingleLine(data.deliveryId, 80)})`
-              );
-              await finishOpenCheckRun(
-                buildSupersededCheckOutput({ oldSha: data.headSha, newerSha })
-              );
-              deliveryCache.markDone(data.deliveryId);
-              return;
-            }
-
-            if (fetchResult.status === 'aborted' || ctx.signal.aborted) {
-              await finishOpenCheckRun(
-                buildInterruptedCheckOutput('Review aborted before completion')
-              );
-              deliveryCache.releaseFailed(data.deliveryId);
-              return;
-            }
-
-            if (fetchResult.status === 'closed_pr') {
-              return;
-            }
-
-            if (fetchResult.status === 'failed') {
-              const failedResult: ReviewResult = {
-                status: 'failed',
-                errorCode: fetchResult.errorCode,
-                safeMessage: fetchResult.safeMessage,
-              };
-              logger.error(
-                formatReviewLogBlock(failedResult, {
-                  owner: data.owner,
-                  repo: data.repo,
-                  pullNumber: data.pullNumber,
-                  headSha: data.headSha,
-                  deliveryId: data.deliveryId,
-                  durationMs: Date.now() - startedAt,
-                  superseded: ctx.isSuperseded(),
-                  supersededBySha: ctx.getLatestSha(),
-                })
-              );
-              await finishOpenCheckRun(
-                buildCheckOutput(failedResult, {
-                  headSha: data.headSha,
-                  model: deps.config.groqModel,
-                  durationMs: Date.now() - startedAt,
-                }),
-                failedResult
-              );
-              deliveryCache.releaseFailed(data.deliveryId);
-              return;
-            }
-
-            const reviewInput: ReviewInput = {
-              owner: data.owner,
-              repo: data.repo,
-              pull_number: data.pullNumber,
-              title: fetchResult.title,
-              headSha: fetchResult.headSha,
-              files: fetchResult.files,
-            };
-
-            const reviewResult = await deps.reviewer.review(reviewInput, fetchResult.headSha, {
-              hitFileListingCap: fetchResult.hitFileListingCap,
-              signal: ctx.signal,
-            });
-
-            const superseded = ctx.isSuperseded();
-            const supersededBySha = ctx.getLatestSha();
-
-            if (superseded) {
-              logger.log(
-                formatReviewLogBlock(reviewResult, {
-                  owner: data.owner,
-                  repo: data.repo,
-                  pullNumber: data.pullNumber,
-                  headSha: fetchResult.headSha,
-                  deliveryId: data.deliveryId,
-                  durationMs: Date.now() - startedAt,
-                  superseded: true,
-                  supersededBySha,
-                })
-              );
-              await finishOpenCheckRun(
-                buildSupersededCheckOutput({
-                  oldSha: fetchResult.headSha,
-                  newerSha: supersededBySha ?? 'newer',
-                })
-              );
-              deliveryCache.markDone(data.deliveryId);
-              return;
-            }
-
-            if (ctx.signal.aborted) {
-              await finishOpenCheckRun(
-                buildInterruptedCheckOutput('Server shutting down')
-              );
-              deliveryCache.releaseFailed(data.deliveryId);
-              return;
-            }
-
-            const durationMs = Date.now() - startedAt;
-            const logBlock = formatReviewLogBlock(reviewResult, {
-              owner: data.owner,
-              repo: data.repo,
-              pullNumber: data.pullNumber,
-              headSha: fetchResult.headSha,
-              deliveryId: data.deliveryId,
-              durationMs,
-              superseded: false,
-            });
-
-            if (reviewResult.status === 'success') {
-              logger.log(logBlock);
-            } else {
-              logger.error(logBlock);
-            }
-
-            let publishOk = true;
-            if (publisher && activeCheckRunId !== null) {
-              const checkOutput = buildCheckOutput(reviewResult, {
-                headSha: fetchResult.headSha,
-                model: deps.config.groqModel,
-                durationMs,
-                maxAnnotations: deps.config.maxAnnotationsPerRun,
-              });
-              const publishOutcome = await finishOpenCheckRun(checkOutput, reviewResult);
-              publishOk =
-                publishOutcome !== null &&
-                publishOutcome.status !== 'failed' &&
-                publishOutcome.status !== 'interrupted';
-            }
-
-            if (reviewResult.status === 'success' && publishOk) {
-              deliveryCache.markDone(data.deliveryId);
-            } else {
-              deliveryCache.releaseFailed(data.deliveryId);
-            }
-          } catch (err) {
-            const safeMsg =
-              err instanceof Error
-                ? sanitizeSingleLine(err.message, 300)
-                : 'Unexpected background processing error.';
-            const failedResult: ReviewResult = {
-              status: 'failed',
-              errorCode: 'UNEXPECTED_ERROR',
-              safeMessage: safeMsg,
-            };
-            logger.error(
-              formatReviewLogBlock(failedResult, {
-                owner: data.owner,
-                repo: data.repo,
-                pullNumber: data.pullNumber,
-                headSha: data.headSha,
-                deliveryId: data.deliveryId,
-                durationMs: Date.now() - startedAt,
-                superseded: ctx.isSuperseded(),
-                supersededBySha: ctx.getLatestSha(),
-              })
-            );
-            await finishOpenCheckRun(
-              buildCheckOutput(failedResult, {
-                headSha: data.headSha,
-                model: deps.config.groqModel,
-                durationMs: Date.now() - startedAt,
-              }),
-              failedResult
-            ).catch(() => {});
-            deliveryCache.releaseFailed(data.deliveryId);
-          }
-        },
-      });
-
-      if (enqueueOutcome === 'shutting_down') {
+      if (shuttingDown) {
         return res.status(503).json({ error: 'Server is shutting down' });
       }
 
-      return res.status(202).json({
-        status: enqueueOutcome === 'overloaded' ? 'overloaded' : 'accepted',
+      const jobPayload: ReviewJobPayload = {
+        schemaVersion: REVIEW_JOB_SCHEMA_VERSION,
+        installationId: data.installationId,
+        repositoryOwner: data.owner,
+        repositoryName: data.repo,
+        repositoryId: data.repoId,
+        pullRequestNumber: data.pullNumber,
+        headSha: data.headSha,
         deliveryId: data.deliveryId,
-      });
+      };
+
+      const enqueuePromise = enqueueReview(jobPayload);
+      inFlightEnqueues.add(enqueuePromise);
+
+      try {
+        const outcome = await enqueuePromise;
+        const prKey = `${sanitizeSingleLine(data.owner, 80)}/${sanitizeSingleLine(data.repo, 80)}#${data.pullNumber}`;
+
+        if (outcome.outcome === 'duplicate' || outcome.outcome === 'ignored_completed') {
+          logger.log(
+            `Webhook deduplicated (delivery=${sanitizeSingleLine(data.deliveryId, 80)}, jobId=${outcome.jobId}, outcome=${outcome.outcome}, pr=${prKey})`
+          );
+          return res.status(202).json({
+            status: 'duplicate',
+            outcome: outcome.outcome,
+            jobId: outcome.jobId,
+            deliveryId: data.deliveryId,
+          });
+        }
+
+        logger.log(
+          `Webhook queued (delivery=${sanitizeSingleLine(data.deliveryId, 80)}, jobId=${outcome.jobId}, outcome=${outcome.outcome}, pr=${prKey})`
+        );
+        return res.status(202).json({
+          status: 'accepted',
+          outcome: outcome.outcome,
+          jobId: outcome.jobId,
+          deliveryId: data.deliveryId,
+        });
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : 'Queue unavailable';
+        const safeReason = sanitizeSingleLine(redactRedisUrl(rawMsg), 220);
+        logger.error(
+          `WEBHOOK_ENQUEUE_UNAVAILABLE delivery=${sanitizeSingleLine(data.deliveryId, 80)} reason="${safeReason}"`
+        );
+        return res.status(503).json({ error: 'Review queue temporarily unavailable' });
+      } finally {
+        inFlightEnqueues.delete(enqueuePromise);
+      }
     }
   );
 
@@ -500,12 +269,31 @@ export function createApp(deps: AppDependencies): CodeSageApp {
     next();
   });
 
+  const shutdown = async (): Promise<void> => {
+    shuttingDown = true;
+    const pending = Array.from(inFlightEnqueues);
+    if (pending.length > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, deps.config.shutdownGraceMs);
+        }),
+      ]);
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+    if (deps.closeQueueFn) {
+      await deps.closeQueueFn().catch(() => {});
+    } else if (deps.queueHandle) {
+      await deps.queueHandle.close().catch(() => {});
+    }
+  };
+
   return {
     app,
-    shutdown: () => scheduler.shutdown(deps.config.shutdownGraceMs),
-    getSchedulerState: () => ({
-      active: scheduler.getActiveCount(),
-      queued: scheduler.getQueuedCount(),
-    }),
+    shutdown,
+    getInFlightCount: () => inFlightEnqueues.size,
   };
 }
