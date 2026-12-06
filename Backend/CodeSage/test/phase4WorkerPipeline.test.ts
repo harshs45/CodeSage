@@ -571,6 +571,7 @@ test('Phase 4 Item 4 (Redis integration): End-to-end BullMQ Worker matches in-pr
   });
 
   const queueHandle = createReviewQueue(config.redis);
+  await queueHandle.queue.waitUntilReady();
   try {
     const enq = await enqueueReviewJob(queueHandle, {
       ...makeJobData({ pullRequestNumber: 99, headSha: 'd'.repeat(40), deliveryId: 'deliv-e2e-1' }),

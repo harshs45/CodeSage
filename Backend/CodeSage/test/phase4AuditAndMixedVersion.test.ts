@@ -88,6 +88,7 @@ test('Phase 4 Item 9 (Redis integration): Redis content audit confirms zero sour
   });
 
   const queueHandle = createReviewQueue(apiConfig.redis);
+  await queueHandle.queue.waitUntilReady();
   const codeSageApp = createApp({ config: apiConfig, queueHandle, logger: { log: () => {}, error: () => {} } });
   const server = http.createServer(codeSageApp.app);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));

@@ -94,6 +94,12 @@ function attachSafeErrorHandler(client: Redis, role: 'producer' | 'worker', logg
   });
 }
 
+export const PRODUCER_MIN_ENQUEUE_TIMEOUT_MS = 250;
+export const PRODUCER_MAX_ENQUEUE_TIMEOUT_MS = 9000;
+export const PRODUCER_CONNECT_TIMEOUT_MS = 3000;
+export const PRODUCER_RECONNECT_BASE_DELAY_MS = 150;
+export const PRODUCER_RECONNECT_MAX_DELAY_MS = 3000;
+
 /**
  * Fail-fast ioredis connection factory for the HTTP API / BullMQ Queue producer.
  * Disables offline command queuing and caps retries/timeouts so Redis outages map cleanly to 503.
@@ -106,7 +112,10 @@ export function createRedisProducerConnection(options: {
   lazyConnect?: boolean;
   logger?: RedisLogger;
 }): Redis {
-  const timeoutMs = Math.max(250, Math.min(options.enqueueTimeoutMs ?? 3000, 9000));
+  const timeoutMs = Math.max(
+    PRODUCER_MIN_ENQUEUE_TIMEOUT_MS,
+    Math.min(options.enqueueTimeoutMs ?? 3000, PRODUCER_MAX_ENQUEUE_TIMEOUT_MS)
+  );
   const maxAttempts = options.maxConnectAttempts;
   const reconnectForever = options.reconnectForever ?? (maxAttempts === undefined);
   const baseOpts = parseRedisConnectionOptions(options.redisUrl);
@@ -115,14 +124,14 @@ export function createRedisProducerConnection(options: {
     ...baseOpts,
     enableOfflineQueue: false,
     maxRetriesPerRequest: 1,
-    connectTimeout: Math.min(timeoutMs, 3000),
+    connectTimeout: Math.min(timeoutMs, PRODUCER_CONNECT_TIMEOUT_MS),
     commandTimeout: timeoutMs,
     ...(options.lazyConnect !== undefined ? { lazyConnect: options.lazyConnect } : {}),
     retryStrategy(times: number): number | null {
       if (!reconnectForever && maxAttempts !== undefined && times > maxAttempts) {
         return null;
       }
-      return Math.min(times * 150, 3000);
+      return Math.min(times * PRODUCER_RECONNECT_BASE_DELAY_MS, PRODUCER_RECONNECT_MAX_DELAY_MS);
     },
   });
 

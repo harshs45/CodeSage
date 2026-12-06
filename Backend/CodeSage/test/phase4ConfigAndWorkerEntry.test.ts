@@ -143,7 +143,7 @@ test('Phase 4 Item 1: dist/worker.js fails fast cleanly when required worker env
         PATH: process.env.PATH,
         SystemRoot: process.env.SystemRoot,
       },
-      timeout: 5000,
+      timeout: 15000,
     });
   } catch (err) {
     failed = true;

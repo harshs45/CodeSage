@@ -351,6 +351,7 @@ test('Phase 4 Item 5 (Redis integration): Reconciler & stalled/exhausted finaliz
   const queueName = `q_${crypto.randomBytes(4).toString('hex')}`;
   const config = makeWorkerConfig(queuePrefix, queueName);
   const queueHandle = createReviewQueue(config.redis);
+  await queueHandle.queue.waitUntilReady();
   const stateStore = new RedisCheckRunStateStore(queueHandle.connection, config.redis);
 
   const mock = createStatefulChecksMock([

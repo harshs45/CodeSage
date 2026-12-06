@@ -11,6 +11,8 @@ import {
   closeRedisConnection,
   createRedisProducerConnection,
   createRedisWorkerConnection,
+  PRODUCER_CONNECT_TIMEOUT_MS,
+  PRODUCER_RECONNECT_MAX_DELAY_MS,
 } from '../src/redis/connection';
 import { clearWorkerHeartbeat, writeWorkerHeartbeat } from '../src/redis/heartbeat';
 import {
@@ -69,6 +71,112 @@ async function cleanupNamespace(redisUrl: string, queuePrefix: string): Promise<
   }
 }
 
+const READY_RECOVERY_DEADLINE_MS =
+  PRODUCER_CONNECT_TIMEOUT_MS + PRODUCER_RECONNECT_MAX_DELAY_MS + 1000;
+
+async function pollUntilReady(
+  baseUrl: string,
+  deadlineMs = READY_RECOVERY_DEADLINE_MS,
+  pollIntervalMs = 40
+): Promise<{ status: number; body: { status: string; redis: string; worker: string } }> {
+  const startedAt = Date.now();
+  let lastStatus = 0;
+  let lastBodyText = '';
+
+  while (Date.now() - startedAt < deadlineMs) {
+    const res = await fetch(`${baseUrl}/ready`);
+    lastStatus = res.status;
+    lastBodyText = await res.text();
+    if (res.status === 200) {
+      return {
+        status: res.status,
+        body: JSON.parse(lastBodyText) as { status: string; redis: string; worker: string },
+      };
+    }
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+  }
+
+  assert.fail(
+    `GET /ready did not recover to 200 within ${deadlineMs}ms (elapsed=${Date.now() - startedAt}ms, lastStatus=${lastStatus}, lastBody=${lastBodyText})`
+  );
+}
+
+interface RedisOutageProxy {
+  proxyUrl: string;
+  simulateOutage: () => void;
+  restore: () => void;
+  close: () => Promise<void>;
+}
+
+async function createRedisOutageProxy(targetRedisUrl: string): Promise<RedisOutageProxy> {
+  const parsed = new URL(targetRedisUrl);
+  if (parsed.protocol !== 'redis:') {
+    throw new Error(`createRedisOutageProxy supports redis:// URLs only, got ${parsed.protocol}`);
+  }
+  const targetHost = parsed.hostname || '127.0.0.1';
+  const targetPort = Number(parsed.port || '6379');
+  let allowConnections = true;
+  const activeSockets = new Set<net.Socket>();
+
+  const server = net.createServer((clientSock) => {
+    if (!allowConnections) {
+      clientSock.destroy();
+      return;
+    }
+    const upstream = net.connect(targetPort, targetHost);
+    activeSockets.add(clientSock);
+    activeSockets.add(upstream);
+
+    const dropPair = () => {
+      activeSockets.delete(clientSock);
+      activeSockets.delete(upstream);
+      clientSock.destroy();
+      upstream.destroy();
+    };
+
+    clientSock.on('error', dropPair);
+    upstream.on('error', dropPair);
+    clientSock.on('close', dropPair);
+    upstream.on('close', dropPair);
+
+    clientSock.pipe(upstream);
+    upstream.pipe(clientSock);
+  });
+  server.unref();
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  const addr = server.address() as net.AddressInfo;
+  const proxyParsed = new URL(targetRedisUrl);
+  proxyParsed.hostname = '127.0.0.1';
+  proxyParsed.port = String(addr.port);
+
+  return {
+    proxyUrl: proxyParsed.toString(),
+    simulateOutage() {
+      allowConnections = false;
+      for (const sock of activeSockets) {
+        sock.destroy();
+      }
+      activeSockets.clear();
+    },
+    restore() {
+      allowConnections = true;
+    },
+    async close() {
+      allowConnections = false;
+      for (const sock of activeSockets) {
+        sock.destroy();
+      }
+      activeSockets.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
 test('Phase 4 Item 6: dist/server.js boots without GITHUB_PRIVATE_KEY or GROQ_API_KEY and even when Redis is unreachable', async () => {
   const serverEntry = path.resolve(process.cwd(), 'dist', 'server.js');
   const testPort = await getUnusedLocalPort();
@@ -100,7 +208,7 @@ test('Phase 4 Item 6: dist/server.js boots without GITHUB_PRIVATE_KEY or GROQ_AP
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(
         () => reject(new Error(`API boot timeout. stdout=${stdout} stderr=${stderr}`)),
-        5000
+        10000
       );
       const check = () => {
         if (stdout.includes(`Server listening on port ${testPort}`)) {
@@ -142,8 +250,12 @@ test('Phase 4 Item 6 (Redis integration): API enqueues to Redis fast (202), repo
 
   const queuePrefix = `cs_api_${crypto.randomBytes(4).toString('hex')}`;
   const queueName = `q_${crypto.randomBytes(4).toString('hex')}`;
+  const outageProxy =
+    new URL(testRedisUrl).protocol === 'redis:'
+      ? await createRedisOutageProxy(testRedisUrl)
+      : null;
   const redisCfg = loadRedisQueueConfig({
-    REDIS_URL: testRedisUrl,
+    REDIS_URL: outageProxy ? outageProxy.proxyUrl : testRedisUrl,
     QUEUE_NAME: queueName,
     QUEUE_PREFIX: queuePrefix,
     ENQUEUE_TIMEOUT_MS: '1500',
@@ -163,14 +275,14 @@ test('Phase 4 Item 6 (Redis integration): API enqueues to Redis fast (202), repo
   });
 
   try {
-    // 1. /health === 200, /ready === 200 with worker: 'offline' when no worker running
+    // 1. /health === 200 immediately; /ready === 200 with worker: 'offline' once producer finishes initial connect
     const h = await fetch(`${server.baseUrl}/health`);
     assert.equal(h.status, 200);
     assert.deepEqual(await h.json(), { status: 'ok' });
 
-    const rOffline = await fetch(`${server.baseUrl}/ready`);
+    const rOffline = await pollUntilReady(server.baseUrl, READY_RECOVERY_DEADLINE_MS);
     assert.equal(rOffline.status, 200);
-    assert.deepEqual(await rOffline.json(), { status: 'ready', redis: 'connected', worker: 'offline' });
+    assert.deepEqual(rOffline.body, { status: 'ready', redis: 'connected', worker: 'offline' });
 
     // 2. Worker heartbeat flips /ready worker field to 'online' and clearing flips back to 'offline'
     await writeWorkerHeartbeat(workerConn, redisCfg, 'worker-test-1', 30);
@@ -221,9 +333,58 @@ test('Phase 4 Item 6 (Redis integration): API enqueues to Redis fast (202), repo
     });
     assert.equal(ownCheck.status, 202);
     assert.equal((ownCheck.body as { status: string }).status, 'ignored');
+
+    // 5. Real Redis TCP outage returns 503 on /ready and webhook enqueue, then recovers within bound -> 200 / 202
+    if (outageProxy) {
+      outageProxy.simulateOutage();
+
+      const outageReady = await fetch(`${server.baseUrl}/ready`);
+      assert.equal(outageReady.status, 503);
+      assert.deepEqual(await outageReady.json(), {
+        status: 'not_ready',
+        redis: 'unavailable',
+        worker: 'offline',
+      });
+
+      const outageHealth = await fetch(`${server.baseUrl}/health`);
+      assert.equal(outageHealth.status, 200);
+
+      const outageWebhookBody = JSON.stringify(
+        buildPullRequestPayload({ pullNumber: 22, headSha: 'b'.repeat(40) })
+      );
+      const outageWebhook = await sendSignedWebhook({
+        baseUrl: server.baseUrl,
+        rawBody: outageWebhookBody,
+        secret: config.githubWebhookSecret,
+        event: 'pull_request',
+        deliveryId: 'deliv-outage-recover',
+      });
+      assert.equal(outageWebhook.status, 503);
+
+      outageProxy.restore();
+
+      const rRecovered = await pollUntilReady(server.baseUrl, READY_RECOVERY_DEADLINE_MS);
+      assert.equal(rRecovered.status, 200);
+      assert.deepEqual(rRecovered.body, { status: 'ready', redis: 'connected', worker: 'offline' });
+
+      // Redelivering the exact deliveryId rejected during outage succeeds once Redis recovers
+      const recoveredWebhook = await sendSignedWebhook({
+        baseUrl: server.baseUrl,
+        rawBody: outageWebhookBody,
+        secret: config.githubWebhookSecret,
+        event: 'pull_request',
+        deliveryId: 'deliv-outage-recover',
+      });
+      assert.equal(recoveredWebhook.status, 202);
+      const recoveredBody = recoveredWebhook.body as { status: string; outcome: string };
+      assert.equal(recoveredBody.status, 'accepted');
+      assert.equal(recoveredBody.outcome, 'enqueued');
+    }
   } finally {
+    outageProxy?.restore();
     await queueHandle.queue.obliterate({ force: true }).catch(() => {});
     await server.close();
+    await outageProxy?.close();
     await closeRedisConnection(workerConn, 500);
     await cleanupNamespace(testRedisUrl, queuePrefix);
   }

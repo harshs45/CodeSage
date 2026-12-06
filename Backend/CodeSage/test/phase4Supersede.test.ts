@@ -55,6 +55,7 @@ test('Phase 4 Item 2 (Redis integration): newer SHA invalidates older waiting/de
   );
 
   const handle = createReviewQueue(config);
+  await handle.queue.waitUntilReady();
   const sha1 = '1'.repeat(40);
   const sha2 = '2'.repeat(40);
   const sha3 = '3'.repeat(40);

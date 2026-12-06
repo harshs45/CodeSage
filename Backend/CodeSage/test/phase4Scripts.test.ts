@@ -155,6 +155,7 @@ test('Phase 4 Item 8 (Redis integration): inspectReviewJob reports sanitized sta
   });
 
   const handle = createReviewQueue(cfg);
+  await handle.queue.waitUntilReady();
   const conn = createRedisWorkerConnection({ redisUrl: testRedisUrl });
   const stateStore = new RedisCheckRunStateStore(conn, cfg);
 

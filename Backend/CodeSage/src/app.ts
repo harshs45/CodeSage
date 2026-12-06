@@ -14,6 +14,8 @@ import { sanitizeSingleLine } from './sanitizer';
 import { validateWebhookRequest } from './webhook/payloadValidator';
 import { verifyGitHubSignature, WEBHOOK_BODY_LIMIT } from './webhook/verifySignature';
 
+export const DEFAULT_READY_CACHE_TTL_MS = 0;
+
 export interface AppLogger {
   log: (message: string) => void;
   error: (message: string) => void;
@@ -30,6 +32,7 @@ export interface AppDependencies {
   queueHandle?: ReviewQueueHandle;
   enqueueFn?: (payload: ReviewJobPayload) => Promise<EnqueueReviewOutcome>;
   readinessCheckFn?: () => Promise<ReadinessStatus>;
+  readyCacheTtlMs?: number;
   closeQueueFn?: () => Promise<void>;
   logger?: AppLogger;
 }
@@ -81,6 +84,8 @@ export function createApp(deps: AppDependencies): CodeSageApp {
   const app = express();
   const inFlightEnqueues = new Set<Promise<unknown>>();
   let shuttingDown = false;
+  const readyCacheTtlMs = Math.max(0, deps.readyCacheTtlMs ?? DEFAULT_READY_CACHE_TTL_MS);
+  let cachedReadiness: { value: ReadinessStatus; expiresAtMs: number } | null = null;
 
   const enqueueReview =
     deps.enqueueFn ??
@@ -91,7 +96,7 @@ export function createApp(deps: AppDependencies): CodeSageApp {
       return enqueueReviewJob(deps.queueHandle, payload);
     });
 
-  const checkReadiness =
+  const probeReadinessUncached =
     deps.readinessCheckFn ??
     (async (): Promise<ReadinessStatus> => {
       if (!deps.queueHandle || shuttingDown) {
@@ -104,6 +109,18 @@ export function createApp(deps: AppDependencies): CodeSageApp {
       const worker = await readWorkerHeartbeatStatus(deps.queueHandle.connection, deps.config.redis);
       return { ready: true, redis: 'connected', worker };
     });
+
+  const checkReadiness = async (): Promise<ReadinessStatus> => {
+    const now = Date.now();
+    if (readyCacheTtlMs > 0 && cachedReadiness && now < cachedReadiness.expiresAtMs) {
+      return cachedReadiness.value;
+    }
+    const status = await probeReadinessUncached();
+    if (readyCacheTtlMs > 0) {
+      cachedReadiness = { value: status, expiresAtMs: now + readyCacheTtlMs };
+    }
+    return status;
+  };
 
   // Liveness endpoint must remain fast and never touch Redis, Groq, or GitHub.
   app.get('/health', (_req: Request, res: Response) => {

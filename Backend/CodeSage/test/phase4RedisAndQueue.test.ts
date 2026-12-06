@@ -418,6 +418,7 @@ test('Phase 4 Stage 1 (Redis integration): Duplicate/active/delayed/failed/compl
   });
 
   const handle = createReviewQueue(cfg);
+  await handle.queue.waitUntilReady();
   const workerConn = createRedisWorkerConnection({ redisUrl: testRedisUrl });
   let activeWorker: Worker<ReviewJobPayload> | null = null;
 
