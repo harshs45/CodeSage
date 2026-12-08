@@ -62,9 +62,23 @@ export interface BuildCheckOutputContext {
   };
 }
 
+export function hasCriticalFinding(result: ReviewResult): boolean {
+  if (result.status !== 'success') {
+    return false;
+  }
+  return (
+    result.findings.some((f) => f.severity === 'critical') ||
+    result.unanchored.some((f) => f.severity === 'critical')
+  );
+}
+
 /**
- * Pure conclusion policy per Phase 2 Section 7.
- * Never returns `failure`.
+ * Pure conclusion policy (fail-closed for incomplete or unsuccessful reviews):
+ * - `cancelled` when superseded by a newer commit (blocks stale SHA; new commit gets a fresh run)
+ * - `failure` when `interrupted`, `skipped`, `partialPublishing`, `result.status === 'failed'`,
+ *   `coverage.status !== 'FULL'`, or at least one `critical` finding exists
+ * - `success` when a completed `FULL` coverage review has zero findings
+ * - `neutral` when a completed `FULL` coverage review has only non-critical findings
  */
 export function conclusionFor(
   result: ReviewResult,
@@ -74,13 +88,16 @@ export function conclusionFor(
     return 'cancelled';
   }
   if (options?.interrupted || options?.skipped || options?.partialPublishing) {
-    return 'neutral';
+    return 'failure';
   }
   if (result.status === 'failed') {
-    return 'neutral';
+    return 'failure';
+  }
+  if (hasCriticalFinding(result) || result.coverage.status !== 'FULL') {
+    return 'failure';
   }
   const totalFindings = result.findings.length + result.unanchored.length;
-  if (result.coverage.status === 'FULL' && totalFindings === 0) {
+  if (totalFindings === 0) {
     return 'success';
   }
   return 'neutral';
@@ -175,14 +192,27 @@ function joinSectionsWithinLimit(
   return truncateWithMarker(finalFull, maxLength);
 }
 
-function conclusionMeaningText(conclusion: CheckRunConclusion, isPartial: boolean): string {
+function conclusionMeaningText(
+  conclusion: CheckRunConclusion,
+  context: { isPartial: boolean; hasCritical: boolean; isPartialPublishing: boolean }
+): string {
+  if (conclusion === 'failure') {
+    if (context.hasCritical) {
+      const partialNote = context.isPartial ? ' (partial coverage)' : '';
+      return `Critical findings detected${partialNote}: one or more critical issues must be resolved before merging when this check is required by GitHub branch protection or rulesets.`;
+    }
+    if (context.isPartial) {
+      return 'Incomplete review (partial coverage): CodeSage could not verify all changes completely, so this check concluded with failure.';
+    }
+    if (context.isPartialPublishing) {
+      return 'Incomplete Check Run publishing: not all inline annotations could be posted, so this check concluded with failure.';
+    }
+    return 'Review did not complete successfully.';
+  }
   if (conclusion === 'success') {
-    return 'Clean review: full coverage with zero findings. This check is advisory and does not block merge.';
+    return 'Clean review: full coverage with zero findings.';
   }
-  if (isPartial) {
-    return 'Advisory check (partial coverage): review completed with input limits or skipped files; findings do not block merge.';
-  }
-  return 'Advisory check: findings were reported for review and do not block merge.';
+  return 'Advisory check: full coverage completed with non-critical findings only.';
 }
 
 function buildAnnotationFromFinding(finding: ReviewFinding): CheckAnnotationInput | null {
@@ -227,7 +257,7 @@ export function buildCheckOutput(
         '',
         'This pull request was **not successfully reviewed**. Do not treat this result as a clean review.',
         '',
-        `- **Conclusion:** \`neutral\` (advisory; review failed)`,
+        `- **Conclusion:** \`failure\` (review failed; retry or redeliver before merging)`,
         `- **Head SHA:** \`${shortSha}\``,
         `- **Model:** \`${safeModel}\``,
         `- **Duration:** ${durationSec}s`,
@@ -301,7 +331,11 @@ export function buildCheckOutput(
   const summaryEssential: string[] = [
     `**${sanitizeMarkdownText(rawTitle, 300)}**`,
     '',
-    conclusionMeaningText(conclusion, result.coverage.status === 'PARTIAL'),
+    conclusionMeaningText(conclusion, {
+      isPartial: result.coverage.status === 'PARTIAL',
+      hasCritical: severityCounts.critical > 0,
+      isPartialPublishing,
+    }),
   ];
 
   if (context.partialPublishing) {
@@ -468,7 +502,7 @@ export function buildInterruptedCheckOutput(reason: string): CheckRunOutputPaylo
     ].join('\n'),
     text: '',
     annotations: [],
-    conclusion: 'neutral',
+    conclusion: 'failure',
     notAnnotated: 0,
   };
 }
@@ -487,7 +521,7 @@ export function buildSkippedBusyCheckOutput(): CheckRunOutputPayload {
     ].join('\n'),
     text: '',
     annotations: [],
-    conclusion: 'neutral',
+    conclusion: 'failure',
     notAnnotated: 0,
   };
 }
@@ -503,6 +537,6 @@ export function buildPartialPublishingCheckOutput(
   return {
     ...rebuilt,
     annotations: baseOutput.annotations,
-    conclusion: 'neutral',
+    conclusion: rebuilt.conclusion,
   };
 }

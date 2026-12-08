@@ -15,7 +15,9 @@ export interface RedisVerificationReport {
   version: string;
   minimumVersion: string;
   recommendedMinimumVersion: string;
-  maxmemoryPolicy: string;
+  maxmemoryPolicy: string | null;
+  maxmemoryPolicyVerified: boolean;
+  warnings: string[];
 }
 
 export interface VerifyRedisClient {
@@ -58,22 +60,48 @@ function extractServerVersion(infoText: string): {
   throw new Error('Could not determine Redis server version from INFO output.');
 }
 
-function parseMaxmemoryPolicyResponse(result: unknown): string {
+export function parseMaxmemoryPolicyResponse(result: unknown): string | null {
   if (Array.isArray(result)) {
+    if (result.length === 0) {
+      return null;
+    }
+    if (result.length % 2 !== 0) {
+      throw new Error('Unexpected response from CONFIG GET maxmemory-policy.');
+    }
     for (let i = 0; i < result.length - 1; i += 2) {
       if (String(result[i]).toLowerCase() === 'maxmemory-policy') {
-        return String(result[i + 1]).trim();
+        const val = typeof result[i + 1] === 'string' || typeof result[i + 1] === 'number'
+          ? String(result[i + 1]).trim()
+          : '';
+        if (val.length === 0) {
+          throw new Error('Unexpected response from CONFIG GET maxmemory-policy.');
+        }
+        return val;
       }
     }
-    if (result.length === 2) {
-      return String(result[1]).trim();
-    }
-  } else if (typeof result === 'object' && result !== null) {
+    throw new Error('Unexpected response from CONFIG GET maxmemory-policy.');
+  }
+
+  if (typeof result === 'object' && result !== null) {
     const rec = result as Record<string, unknown>;
-    if (rec['maxmemory-policy'] !== undefined) {
-      return String(rec['maxmemory-policy']).trim();
+    const keys = Object.keys(rec);
+    if (keys.length === 0) {
+      return null;
+    }
+    for (const key of keys) {
+      if (key.toLowerCase() === 'maxmemory-policy') {
+        const rawVal = rec[key];
+        const val = typeof rawVal === 'string' || typeof rawVal === 'number'
+          ? String(rawVal).trim()
+          : '';
+        if (val.length === 0) {
+          throw new Error('Unexpected response from CONFIG GET maxmemory-policy.');
+        }
+        return val;
+      }
     }
   }
+
   throw new Error('Unexpected response from CONFIG GET maxmemory-policy.');
 }
 
@@ -117,10 +145,20 @@ export async function verifyRedisInstance(
   }
 
   const maxmemoryPolicy = parseMaxmemoryPolicyResponse(rawPolicyResult);
-  if (maxmemoryPolicy !== 'noeviction') {
+  const warnings: string[] = [];
+  let maxmemoryPolicyVerified = false;
+
+  if (maxmemoryPolicy === null) {
+    const warning =
+      'WARNING: Redis eviction policy could not be verified programmatically (CONFIG GET maxmemory-policy returned an empty response). Confirm in the Redis provider dashboard (e.g., Upstash) that eviction is disabled / set to "noeviction".';
+    warnings.push(warning);
+    logger.warn?.(warning);
+  } else if (maxmemoryPolicy !== 'noeviction') {
     throw new Error(
       `Invalid Redis maxmemory-policy "${sanitizeSingleLine(maxmemoryPolicy, 60)}": BullMQ requires "noeviction".`
     );
+  } else {
+    maxmemoryPolicyVerified = true;
   }
 
   return {
@@ -130,6 +168,8 @@ export async function verifyRedisInstance(
     minimumVersion,
     recommendedMinimumVersion,
     maxmemoryPolicy,
+    maxmemoryPolicyVerified,
+    warnings,
   };
 }
 
@@ -163,8 +203,11 @@ async function main(): Promise<void> {
     };
 
     const report = await verifyRedisInstance(verifyClient, redactedTarget, console);
+    const policySummary = report.maxmemoryPolicyVerified
+      ? report.maxmemoryPolicy
+      : 'unverified (confirm noeviction in Redis provider dashboard)';
     console.log(
-      `Redis verification PASSED (target=${report.redactedTarget}, engine=${report.engine}, version=${report.version}, minimum=${report.minimumVersion}, maxmemory-policy=${report.maxmemoryPolicy})`
+      `Redis verification PASSED (target=${report.redactedTarget}, engine=${report.engine}, version=${report.version}, minimum=${report.minimumVersion}, maxmemory-policy=${policySummary})`
     );
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);

@@ -9,6 +9,11 @@ import { RedisCheckRunStateStore } from '../src/redis/publishState';
 import { inspectReviewJob } from '../src/scripts/inspectJob';
 import { runWorkerPreflight } from '../src/scripts/preflight';
 import {
+  parseMaxmemoryPolicyResponse,
+  verifyRedisInstance,
+  VerifyRedisClient,
+} from '../src/scripts/verifyRedis';
+import {
   AppWebhookDeliverySummary,
   GitHubWebhookDeliveriesClient,
   runRecoverDeliveries,
@@ -215,4 +220,105 @@ test('Phase 4 Item 8 (Redis integration): inspectReviewJob reports sanitized sta
     await closeRedisConnection(conn, 500);
     await cleanupNamespace(testRedisUrl, queuePrefix);
   }
+});
+
+test('Phase 4 verifyRedis: handles populated, empty (Upstash), unsafe, and malformed CONFIG GET responses', async () => {
+  // 1. Populated safe responses (array & object)
+  assert.equal(parseMaxmemoryPolicyResponse(['maxmemory-policy', 'noeviction']), 'noeviction');
+  assert.equal(parseMaxmemoryPolicyResponse({ 'maxmemory-policy': 'noeviction' }), 'noeviction');
+
+  const warningsPopulated: string[] = [];
+  const populatedClient: VerifyRedisClient = {
+    ping: async () => 'PONG',
+    info: async () => 'redis_version:8.0.5\n',
+    config: async () => ['maxmemory-policy', 'noeviction'],
+  };
+  const populatedReport = await verifyRedisInstance(populatedClient, 'rediss://****@example.test:6379', {
+    log: () => {},
+    warn: (m) => warningsPopulated.push(m),
+  });
+  assert.equal(populatedReport.maxmemoryPolicy, 'noeviction');
+  assert.equal(populatedReport.maxmemoryPolicyVerified, true);
+  assert.deepEqual(warningsPopulated, []);
+
+  // 2. Empty responses (e.g., Upstash returns []) pass with unverified status + clear warning (never assume noeviction)
+  assert.equal(parseMaxmemoryPolicyResponse([]), null);
+  assert.equal(parseMaxmemoryPolicyResponse({}), null);
+
+  for (const emptyResp of [[], {}]) {
+    const emptyWarnings: string[] = [];
+    const emptyClient: VerifyRedisClient = {
+      ping: async () => 'PONG',
+      info: async () => 'redis_version:8.4.0\n',
+      config: async () => emptyResp,
+    };
+    const emptyReport = await verifyRedisInstance(emptyClient, 'rediss://****@example.test:6379', {
+      log: () => {},
+      warn: (m) => emptyWarnings.push(m),
+    });
+    assert.equal(emptyReport.maxmemoryPolicy, null);
+    assert.equal(emptyReport.maxmemoryPolicyVerified, false);
+    assert.equal(emptyWarnings.length, 1);
+    assert.match(emptyWarnings[0], /could not be verified/i);
+    assert.match(emptyWarnings[0], /dashboard/i);
+    assert.equal(emptyReport.warnings.length, 1);
+  }
+
+  // 3. Explicit unsafe eviction policy still fails strictly
+  for (const unsafeResp of [['maxmemory-policy', 'allkeys-lru'], { 'maxmemory-policy': 'volatile-lru' }]) {
+    const unsafeClient: VerifyRedisClient = {
+      ping: async () => 'PONG',
+      info: async () => 'redis_version:8.0.5\n',
+      config: async () => unsafeResp,
+    };
+    await assert.rejects(
+      () => verifyRedisInstance(unsafeClient, 'rediss://****@example.test:6379', { log: () => {} }),
+      /BullMQ requires "noeviction"/
+    );
+  }
+
+  // 4. Malformed responses fail cleanly
+  for (const badResp of [
+    null,
+    'noeviction',
+    123,
+    ['only-one'],
+    ['other-key', 'noeviction'],
+    { otherKey: 'noeviction' },
+    ['maxmemory-policy', ''],
+  ]) {
+    assert.throws(
+      () => parseMaxmemoryPolicyResponse(badResp),
+      /Unexpected response from CONFIG GET maxmemory-policy/
+    );
+  }
+});
+
+test('Phase 4 Item 8: runWorkerPreflight surfaces unverified policy warning cleanly without leaking secrets', async () => {
+  const report = await runWorkerPreflight({
+    env: {
+      GITHUB_APP_ID: '12345',
+      GITHUB_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----\nSECRET_MATERIAL\n-----END RSA PRIVATE KEY-----',
+      GROQ_API_KEY: 'gsk_secret_value',
+      GROQ_MODEL: 'openai/gpt-oss-120b',
+      REDIS_URL: 'rediss://default:secret_pw@cache.example.test:6379',
+    },
+    nodeVersion: 'v24.11.1',
+    checkRedis: async () => ({
+      version: '8.4.0',
+      maxmemoryPolicy: null,
+      maxmemoryPolicyVerified: false,
+    }),
+    checkGitHubAppAuth: async () => ({ appSlug: 'codesage-dev' }),
+    checkGroqReachable: async () => ({ modelPresent: true }),
+  });
+
+  assert.equal(report.overallPass, true);
+  const redisCheck = report.checks.find((c) => c.name === 'Redis & noeviction');
+  assert.ok(redisCheck);
+  assert.equal(redisCheck.status, 'PASS');
+  assert.match(redisCheck.detail, /policy=unverified/);
+  assert.match(redisCheck.detail, /dashboard/i);
+  assert.equal(redisCheck.detail.includes('policy=noeviction'), false);
+  assert.equal(JSON.stringify(report).includes('secret_pw'), false);
 });

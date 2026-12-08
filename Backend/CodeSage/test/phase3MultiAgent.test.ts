@@ -326,7 +326,7 @@ test('Phase 3: Visible partial agent failure keeps successful findings and total
     model: 'test-model',
     durationMs: 1200,
   });
-  assert.equal(checkOut.conclusion, 'neutral');
+  assert.equal(checkOut.conclusion, 'failure');
   assert.ok(checkOut.title.includes('(PARTIAL COVERAGE)'));
   assert.ok(checkOut.summary.includes('### Specialist Agents'));
   assert.ok(checkOut.summary.includes('`logic-bug`') && checkOut.summary.includes('**FAILED**'));

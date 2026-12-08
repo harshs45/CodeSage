@@ -27,7 +27,11 @@ export interface PreflightReport {
 export interface PreflightDependencies {
   env: NodeJS.ProcessEnv;
   nodeVersion?: string;
-  checkRedis?: (config: WorkerConfig) => Promise<{ version: string; maxmemoryPolicy: string }>;
+  checkRedis?: (config: WorkerConfig) => Promise<{
+    version: string;
+    maxmemoryPolicy: string | null;
+    maxmemoryPolicyVerified?: boolean;
+  }>;
   checkGitHubAppAuth?: (config: WorkerConfig) => Promise<{ appSlug?: string }>;
   checkGroqReachable?: (config: WorkerConfig) => Promise<{ modelPresent: boolean }>;
   checkRenderHealth?: (url: string) => Promise<{ status: number; bodyStatus?: string }>;
@@ -41,7 +45,7 @@ function parseMajorNodeVersion(versionStr: string): number {
 
 async function defaultCheckRedis(
   config: WorkerConfig
-): Promise<{ version: string; maxmemoryPolicy: string }> {
+): Promise<{ version: string; maxmemoryPolicy: string | null; maxmemoryPolicyVerified: boolean }> {
   const client = createRedisProducerConnection({
     redisUrl: config.redis.redisUrl,
     enqueueTimeoutMs: Math.max(config.redis.enqueueTimeoutMs, 3000),
@@ -63,6 +67,7 @@ async function defaultCheckRedis(
     return {
       version: report.version,
       maxmemoryPolicy: report.maxmemoryPolicy,
+      maxmemoryPolicyVerified: report.maxmemoryPolicyVerified,
     };
   } finally {
     await closeRedisConnection(client, 1000);
@@ -141,10 +146,14 @@ export async function runWorkerPreflight(deps: PreflightDependencies): Promise<P
   } else {
     try {
       const r = await (deps.checkRedis ?? defaultCheckRedis)(workerConfig);
+      const policyVerified = r.maxmemoryPolicyVerified ?? r.maxmemoryPolicy === 'noeviction';
+      const policyDetail = policyVerified
+        ? `policy=${r.maxmemoryPolicy}`
+        : 'policy=unverified (WARNING: confirm noeviction in Redis provider dashboard)';
       checks.push({
         name: 'Redis & noeviction',
         status: 'PASS',
-        detail: `${redactRedisUrl(workerConfig.redis.redisUrl)} version=${r.version} policy=${r.maxmemoryPolicy}`,
+        detail: `${redactRedisUrl(workerConfig.redis.redisUrl)} version=${r.version} ${policyDetail}`,
       });
     } catch (err) {
       checks.push({

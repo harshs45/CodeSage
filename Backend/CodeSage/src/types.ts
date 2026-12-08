@@ -144,7 +144,7 @@ export type ReviewResult =
       safeMessage: string;
     };
 
-export type CheckRunConclusion = 'success' | 'neutral' | 'cancelled';
+export type CheckRunConclusion = 'success' | 'neutral' | 'cancelled' | 'failure';
 
 export type CheckAnnotationLevel = 'notice' | 'warning' | 'failure';
 

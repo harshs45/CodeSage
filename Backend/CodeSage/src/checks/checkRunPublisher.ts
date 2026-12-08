@@ -536,7 +536,7 @@ export class CheckRunPublisher {
                   repo: params.repo,
                   checkRunId: extra.id,
                   status: 'completed',
-                  conclusion: 'neutral',
+                  conclusion: 'failure',
                   completedAt: new Date().toISOString(),
                   output: {
                     title: PREVIOUS_INTERRUPTED_TITLE,
@@ -578,7 +578,7 @@ export class CheckRunPublisher {
                   repo: params.repo,
                   checkRunId: orphan.id,
                   status: 'completed',
-                  conclusion: 'neutral',
+                  conclusion: 'failure',
                   completedAt: new Date().toISOString(),
                   output: {
                     title: PREVIOUS_INTERRUPTED_TITLE,
@@ -933,7 +933,7 @@ export class CheckRunPublisher {
         } else {
           finalOutput = {
             ...params.output,
-            conclusion: 'neutral',
+            conclusion: 'failure',
             summary: `${params.output.summary}\n\n**Partial annotation publishing notice:** Posted ${postedCount} of ${allAnnotations.length} annotations (${sanitizeSingleLine(partialReason, 200)}).`,
           };
         }

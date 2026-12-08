@@ -432,7 +432,7 @@ test('Phase 4 Item 4: Worker error taxonomy (PERMANENT vs TRANSIENT vs RATE_LIMI
       (err: unknown) => err instanceof RetryableWorkerError && err.category === 'TRANSIENT'
     );
     assert.equal(checks.updated[0].status, 'completed');
-    assert.equal(checks.updated[0].conclusion, 'neutral');
+    assert.equal(checks.updated[0].conclusion, 'failure');
   }
 
   // Rate-limited GitHub 429 with Retry-After -> moveToDelayed + DelayedError

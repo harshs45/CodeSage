@@ -11,7 +11,7 @@ import {
 import { GitHubChecksClient, RemoteAnnotation, RemoteCheckRun } from '../src/github';
 import { ReviewFinding, ReviewResult } from '../src/types';
 
-function makeResult(annotationCount: number): ReviewResult {
+function makeResult(annotationCount: number): Extract<ReviewResult, { status: 'success' }> {
   const findings: ReviewFinding[] = Array.from({ length: annotationCount }, (_, idx) => ({
     severity: 'medium',
     category: 'bug',
@@ -149,7 +149,7 @@ test('CheckRunPublisher enforces existing-run rules (already reviewed, orphan cl
       id: 60,
       name: 'CodeSage Review',
       status: 'completed',
-      conclusion: 'neutral',
+      conclusion: 'failure',
       appId: 4737427,
       title: 'REVIEW FAILED: timeout',
       annotationCount: 0,
@@ -189,7 +189,7 @@ test('CheckRunPublisher enforces existing-run rules (already reviewed, orphan cl
   assert.equal(start2.status, 'created');
   assert.equal(mock2.updateCalls[0].checkRunId, 61);
   assert.equal(mock2.updateCalls[0].title, PREVIOUS_INTERRUPTED_TITLE);
-  assert.equal(mock2.updateCalls[0].conclusion, 'neutral');
+  assert.equal(mock2.updateCalls[0].conclusion, 'failure');
 });
 
 test('CheckRunPublisher retries 5xx and reconciles ambiguous timeout without duplicating annotations', async () => {
@@ -270,7 +270,7 @@ test('CheckRunPublisher retries 5xx and reconciles ambiguous timeout without dup
   assert.equal(registry.size(), 0);
 });
 
-test('CheckRunPublisher completes run neutral on retry exhaustion and logs CHECK_ANNOTATIONS_PARTIAL', async () => {
+test('CheckRunPublisher completes run with failure on retry exhaustion and logs CHECK_ANNOTATIONS_PARTIAL', async () => {
   const registry = new OpenCheckRunRegistry();
   const mock = createMockChecksClient();
   const errors: string[] = [];
@@ -330,7 +330,7 @@ test('CheckRunPublisher completes run neutral on retry exhaustion and logs CHECK
   assert.ok(errors.some((e) => e.includes('CHECK_ANNOTATIONS_PARTIAL')));
   const last = mock.updateCalls[mock.updateCalls.length - 1];
   assert.equal(last.status, 'completed');
-  assert.equal(last.conclusion, 'neutral');
+  assert.equal(last.conclusion, 'failure');
   assert.equal(registry.size(), 0);
 });
 
@@ -454,7 +454,7 @@ test('CheckRunPublisher handles 403 permission denied, 422 fork SHA rejection, 4
   assert.equal(registry.size(), 0);
   const last = mock.updateCalls[mock.updateCalls.length - 1];
   assert.equal(last.status, 'completed');
-  assert.equal(last.conclusion, 'neutral');
+  assert.equal(last.conclusion, 'failure');
 });
 
 test('CheckRunPublisher avoids duplicate completion when completeCheckRun and completeOpenRunsOnShutdown race', async () => {
@@ -581,5 +581,131 @@ test('CheckRunPublisher avoids duplicate completion when completeCheckRun and co
     (u) => u.checkRunId === start2.checkRunId && u.status === 'completed'
   );
   assert.equal(completedForRun2.length, 1);
-  assert.equal(completedForRun2[0].conclusion, 'neutral');
+  assert.equal(completedForRun2[0].conclusion, 'failure');
+});
+
+test('CheckRunPublisher concludes failure when a critical finding exists and passes once resolved', async () => {
+  const registry = new OpenCheckRunRegistry();
+  const mock = createMockChecksClient();
+  const publisher = new CheckRunPublisher({
+    checksClient: mock.client,
+    registry,
+    config: {
+      appId: '4737427',
+      checkRunName: 'CodeSage Review',
+      requestTimeoutMs: 5000,
+      publishBudgetMs: 15000,
+    },
+    logger: { log: () => {}, error: () => {} },
+  });
+
+  // 1. Commit SHA 1 has a critical finding -> GitHub Check Run concludes `failure`
+  const startFail = await publisher.prepareAndStartCheckRun({
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    repoId: 10,
+    pullNumber: 5,
+    headSha: 'sha-crit-1',
+    deliveryId: 'd-crit-1',
+    isFork: false,
+  });
+  if (startFail.status !== 'created') throw new Error('Expected created');
+
+  const critResult: ReviewResult = {
+    ...makeResult(0),
+    headSha: 'sha-crit-1',
+    findings: [
+      {
+        severity: 'critical',
+        category: 'security',
+        filename: 'src/auth.ts',
+        line: 12,
+        message: 'Hardcoded JWT secret',
+        suggestion: 'Load secret from environment.',
+        confidence: 'high',
+      },
+    ],
+  };
+  const critCtx = { headSha: 'sha-crit-1', model: 'm', durationMs: 500, maxAnnotations: 200 };
+  await publisher.completeCheckRun({
+    checkRunId: startFail.checkRunId,
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    deliveryId: 'd-crit-1',
+    output: buildCheckOutput(critResult, critCtx),
+    reviewResult: critResult,
+    outputContext: critCtx,
+  });
+
+  const critCompleted = mock.updateCalls.filter(
+    (u) => u.checkRunId === startFail.checkRunId && u.status === 'completed'
+  );
+  assert.equal(critCompleted.length, 1);
+  assert.equal(critCompleted[0].conclusion, 'failure');
+
+  // 2. Follow-up commit resolves critical finding cleanly -> Check Run concludes `success`
+  const startClean = await publisher.prepareAndStartCheckRun({
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    repoId: 10,
+    pullNumber: 5,
+    headSha: 'sha-clean-2',
+    deliveryId: 'd-clean-2',
+    isFork: false,
+  });
+  if (startClean.status !== 'created') throw new Error('Expected created');
+
+  const cleanRes: ReviewResult = { ...makeResult(0), headSha: 'sha-clean-2' };
+  const cleanCtx = { headSha: 'sha-clean-2', model: 'm', durationMs: 400, maxAnnotations: 200 };
+  await publisher.completeCheckRun({
+    checkRunId: startClean.checkRunId,
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    deliveryId: 'd-clean-2',
+    output: buildCheckOutput(cleanRes, cleanCtx),
+    reviewResult: cleanRes,
+    outputContext: cleanCtx,
+  });
+
+  const cleanCompleted = mock.updateCalls.filter(
+    (u) => u.checkRunId === startClean.checkRunId && u.status === 'completed'
+  );
+  assert.equal(cleanCompleted.length, 1);
+  assert.equal(cleanCompleted[0].conclusion, 'success');
+
+  // 3. Follow-up commit with only non-critical findings concludes `neutral` (passes required check)
+  const startNonCrit = await publisher.prepareAndStartCheckRun({
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    repoId: 10,
+    pullNumber: 5,
+    headSha: 'sha-med-3',
+    deliveryId: 'd-med-3',
+    isFork: false,
+  });
+  if (startNonCrit.status !== 'created') throw new Error('Expected created');
+
+  const medRes: ReviewResult = { ...makeResult(1), headSha: 'sha-med-3' };
+  const medCtx = { headSha: 'sha-med-3', model: 'm', durationMs: 400, maxAnnotations: 200 };
+  await publisher.completeCheckRun({
+    checkRunId: startNonCrit.checkRunId,
+    installationId: 1,
+    owner: 'harshs45',
+    repo: 'CodeSage-Test',
+    deliveryId: 'd-med-3',
+    output: buildCheckOutput(medRes, medCtx),
+    reviewResult: medRes,
+    outputContext: medCtx,
+  });
+
+  const medCompleted = mock.updateCalls.filter(
+    (u) => u.checkRunId === startNonCrit.checkRunId && u.status === 'completed'
+  );
+  assert.equal(medCompleted.length, 1);
+  assert.equal(medCompleted[0].conclusion, 'neutral');
 });

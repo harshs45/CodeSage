@@ -5,6 +5,7 @@ import {
   batchAnnotations,
   buildCheckOutput,
   buildInterruptedCheckOutput,
+  buildPartialPublishingCheckOutput,
   buildSkippedBusyCheckOutput,
   buildSupersededCheckOutput,
   conclusionFor,
@@ -43,7 +44,7 @@ function makeFinding(overrides: Partial<ReviewFinding> = {}): ReviewFinding {
   };
 }
 
-test('conclusionFor covers all Section 7 rows and never returns failure', () => {
+test('conclusionFor returns failure on critical/incomplete/failed reviews, cancelled on superseded, and success/neutral only on complete valid reviews', () => {
   const cleanFull: ReviewResult = {
     status: 'success',
     headSha: 'abc1234',
@@ -55,11 +56,36 @@ test('conclusionFor covers all Section 7 rows and never returns failure', () => 
   };
   assert.equal(conclusionFor(cleanFull), 'success');
 
-  const withFindings: ReviewResult = {
+  const withCriticalAnchored: ReviewResult = {
     ...cleanFull,
     findings: [makeFinding({ severity: 'critical' })],
   };
-  assert.equal(conclusionFor(withFindings), 'neutral');
+  assert.equal(conclusionFor(withCriticalAnchored), 'failure');
+
+  const withCriticalUnanchored: ReviewResult = {
+    ...cleanFull,
+    unanchored: [makeFinding({ line: null, severity: 'critical' })],
+  };
+  assert.equal(conclusionFor(withCriticalUnanchored), 'failure');
+
+  const withCriticalPartial: ReviewResult = {
+    ...cleanFull,
+    findings: [makeFinding({ severity: 'critical' })],
+    coverage: makeCoverage('PARTIAL'),
+  };
+  assert.equal(conclusionFor(withCriticalPartial), 'failure');
+  assert.equal(conclusionFor(withCriticalAnchored, { partialPublishing: true }), 'failure');
+
+  const withNonCriticalFindings: ReviewResult = {
+    ...cleanFull,
+    findings: [
+      makeFinding({ severity: 'high' }),
+      makeFinding({ severity: 'medium' }),
+      makeFinding({ severity: 'low' }),
+      makeFinding({ severity: 'info' }),
+    ],
+  };
+  assert.equal(conclusionFor(withNonCriticalFindings), 'neutral');
 
   const withUnanchoredOnly: ReviewResult = {
     ...cleanFull,
@@ -67,23 +93,30 @@ test('conclusionFor covers all Section 7 rows and never returns failure', () => 
   };
   assert.equal(conclusionFor(withUnanchoredOnly), 'neutral');
 
+  // Partial coverage (zero findings or non-critical findings) must NOT silently pass as neutral/success
   const cleanPartial: ReviewResult = {
     ...cleanFull,
     coverage: makeCoverage('PARTIAL'),
   };
-  assert.equal(conclusionFor(cleanPartial), 'neutral');
+  assert.equal(conclusionFor(cleanPartial), 'failure');
+
+  const nonCriticalPartial: ReviewResult = {
+    ...withNonCriticalFindings,
+    coverage: makeCoverage('PARTIAL'),
+  };
+  assert.equal(conclusionFor(nonCriticalPartial), 'failure');
 
   const failed: ReviewResult = {
     status: 'failed',
     errorCode: 'PROVIDER_ERROR',
     safeMessage: 'Groq server error (HTTP 503).',
   };
-  assert.equal(conclusionFor(failed), 'neutral');
+  assert.equal(conclusionFor(failed), 'failure');
 
-  assert.equal(conclusionFor(cleanFull, { superseded: true }), 'cancelled');
-  assert.equal(conclusionFor(cleanFull, { interrupted: true }), 'neutral');
-  assert.equal(conclusionFor(cleanFull, { skipped: true }), 'neutral');
-  assert.equal(conclusionFor(cleanFull, { partialPublishing: true }), 'neutral');
+  assert.equal(conclusionFor(withCriticalAnchored, { superseded: true }), 'cancelled');
+  assert.equal(conclusionFor(cleanFull, { interrupted: true }), 'failure');
+  assert.equal(conclusionFor(cleanFull, { skipped: true }), 'failure');
+  assert.equal(conclusionFor(cleanFull, { partialPublishing: true }), 'failure');
 });
 
 test('annotationLevelFor maps severities consistently', () => {
@@ -141,7 +174,8 @@ test('buildCheckOutput sorts deterministically, separates unanchored, uses fence
     maxAnnotations: 200,
   });
 
-  assert.equal(out.conclusion, 'neutral');
+  assert.equal(out.conclusion, 'failure');
+  assert.ok(out.summary.includes('Critical findings detected'));
   assert.ok(out.title.startsWith(REVIEW_COMPLETE_TITLE_PREFIX));
   assert.equal(out.annotations.length, 2);
   assert.equal(out.annotations[0].path, 'src/a.ts');
@@ -166,7 +200,7 @@ test('buildCheckOutput handles failed, partial coverage, superseded, interrupted
     },
     { headSha: 'abcdef123', model: 'bad', durationMs: 500 }
   );
-  assert.equal(failedOut.conclusion, 'neutral');
+  assert.equal(failedOut.conclusion, 'failure');
   assert.ok(failedOut.title.startsWith(REVIEW_FAILED_TITLE_PREFIX));
   assert.ok(!failedOut.summary.includes('Findings by severity'));
 
@@ -182,7 +216,7 @@ test('buildCheckOutput handles failed, partial coverage, superseded, interrupted
     },
     { headSha: 'abcdef123', model: 'm', durationMs: 500 }
   );
-  assert.equal(partialZero.conclusion, 'neutral');
+  assert.equal(partialZero.conclusion, 'failure');
   assert.ok(partialZero.title.includes('(PARTIAL COVERAGE)'));
 
   for (const count of [0, 1, 49, 50, 51, 120, 225]) {
@@ -216,6 +250,37 @@ test('buildCheckOutput handles failed, partial coverage, superseded, interrupted
   }
 
   assert.equal(buildSupersededCheckOutput({ oldSha: '1111111', newerSha: '2222222' }).conclusion, 'cancelled');
-  assert.equal(buildInterruptedCheckOutput('SIGTERM').conclusion, 'neutral');
-  assert.equal(buildSkippedBusyCheckOutput().conclusion, 'neutral');
+  assert.equal(buildInterruptedCheckOutput('SIGTERM').conclusion, 'failure');
+  assert.equal(buildSkippedBusyCheckOutput().conclusion, 'failure');
+
+  // Partial publishing fails closed regardless of whether critical or non-critical findings exist
+  const criticalResult: ReviewResult = {
+    status: 'success',
+    headSha: 'abcdef123',
+    findings: [makeFinding({ severity: 'critical' })],
+    unanchored: [],
+    skippedFiles: [],
+    coverage: makeCoverage('FULL'),
+    model: 'm',
+  };
+  const criticalCtx = {
+    headSha: 'abcdef123',
+    model: 'm',
+    durationMs: 1000,
+    partialPublishing: { posted: 0, total: 1, reason: 'Batch API timeout' },
+  };
+  const partialCritical = buildPartialPublishingCheckOutput(
+    buildCheckOutput(criticalResult, criticalCtx),
+    criticalResult,
+    criticalCtx
+  );
+  assert.equal(partialCritical.conclusion, 'failure');
+
+  const nonCriticalResult: ReviewResult = { ...criticalResult, findings: [makeFinding({ severity: 'high' })] };
+  const partialNonCritical = buildPartialPublishingCheckOutput(
+    buildCheckOutput(nonCriticalResult, criticalCtx),
+    nonCriticalResult,
+    criticalCtx
+  );
+  assert.equal(partialNonCritical.conclusion, 'failure');
 });

@@ -425,7 +425,7 @@ test('Phase 4 Item 5 (Redis integration): Reconciler & stalled/exhausted finaliz
     assert.equal(summary.reconciledInterrupted, 1);
     const run1001 = mock.runs.find((r) => r.id === 1001);
     assert.equal(run1001?.status, 'completed');
-    assert.equal(run1001?.conclusion, 'neutral');
+    assert.equal(run1001?.conclusion, 'failure');
     assert.equal((await stateStore.listOpen()).length, 0);
 
     // Permanently stalled job finalizer completes Check Run 1002 truthfully
@@ -468,7 +468,7 @@ test('Phase 4 Item 5 (Redis integration): Reconciler & stalled/exhausted finaliz
     assert.equal(finalized, true);
     const run1002 = mock.runs.find((r) => r.id === 1002);
     assert.equal(run1002?.status, 'completed');
-    assert.equal(run1002?.conclusion, 'neutral');
+    assert.equal(run1002?.conclusion, 'failure');
   } finally {
     await queueHandle.queue.obliterate({ force: true }).catch(() => {});
     await queueHandle.close();

@@ -213,10 +213,10 @@ test('Phase 4 Item 7 (Redis integration): Worker shutdown completes within <8s g
     const snap = await observerBudget.getUsageSnapshot();
     assert.equal(snap.inFlightTokens, 0);
 
-    // Check Run completed truthfully as neutral interrupted (or failed) without staying in_progress
+    // Check Run completed truthfully as failure (interrupted) without staying in_progress or bypassing required checks
     assert.ok(
-      checksUpdates.some((u) => u.status === 'completed' && u.conclusion === 'neutral'),
-      `Expected completed neutral update, got ${JSON.stringify(checksUpdates)}`
+      checksUpdates.some((u) => u.status === 'completed' && u.conclusion === 'failure'),
+      `Expected completed failure update, got ${JSON.stringify(checksUpdates)}`
     );
   } finally {
     await closeRedisConnection(observerConn, 500);

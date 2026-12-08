@@ -146,7 +146,7 @@ test('Phase 2: CHECK_RUN_ENABLED=false makes zero Checks API calls and keeps Pha
   }
 });
 
-test('Phase 2: Every handled failure path completes its Check Run as neutral (never stuck in_progress)', async () => {
+test('Phase 2: Every handled failure path completes its Check Run as failure (never stuck in_progress or silently passing)', async () => {
   const config = createTestConfig({ checkRunEnabled: true });
   const spy = createChecksSpy();
   let mode: 'github_fail' | 'ai_fail' | 'throw_err' = 'github_fail';
@@ -207,7 +207,7 @@ test('Phase 2: Every handled failure path completes its Check Run as neutral (ne
     assert.equal(spy.updates.length, 3);
     for (const upd of spy.updates) {
       assert.equal(upd.status, 'completed');
-      assert.equal(upd.conclusion, 'neutral');
+      assert.equal(upd.conclusion, 'failure');
       assert.ok(upd.title.startsWith('REVIEW FAILED:'));
     }
   } finally {
@@ -573,7 +573,7 @@ test('Phase 2: Shutdown completes open Check Runs as neutral interrupted', async
     spy.updates.some(
       (u) =>
         u.status === 'completed' &&
-        u.conclusion === 'neutral' &&
+        u.conclusion === 'failure' &&
         u.title === 'Review interrupted by server shutdown'
     )
   );
@@ -655,6 +655,6 @@ test('Phase 2: Shutdown avoids duplicate Check Run completion if an in-flight re
 
   const completedUpdates = spy.updates.filter((u) => u.status === 'completed');
   assert.equal(completedUpdates.length, 1);
-  assert.equal(completedUpdates[0].conclusion, 'neutral');
+  assert.equal(completedUpdates[0].conclusion, 'failure');
   assert.equal(completedUpdates[0].title, 'Review interrupted by server shutdown');
 });
