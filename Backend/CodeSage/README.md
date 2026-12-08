@@ -61,3 +61,5 @@ powercfg /change hibernate-timeout-ac 60
 - **Laptop availability:** Reviews stay safely queued in Redis whenever the local worker is offline; Check Runs left `in_progress` by a hard kill/power loss stay open until the worker restarts and the orphan reconciler runs.
 - **Free-tier Redis persistence & retention:** A cloud Redis restart can drop queued jobs whose webhooks already returned `202` (`recover:deliveries` only detects failed HTTP deliveries). Completed job retention (`2h` default) defines the duplicate-redelivery ignore window.
 - **Render free-tier sleep:** Wake Render `/health` ~1 minute before demos; use `npm run recover:deliveries` if a webhook failed during cold start.
+
+<!-- TEMPORARY PHASE 4 E2E SMOKE TEST MARKER: Safe documentation-only change for end-to-end Render + Upstash + Windows worker verification (remove before final merge). -->
