@@ -7,6 +7,7 @@ import {
 } from './checks/checkOutputBuilder';
 import { CheckRunPublisher } from './checks/checkRunPublisher';
 import { WorkerConfig } from './config';
+import { ReviewPersistenceStore } from './db/reviewRepository';
 import {
   GitHubChecksClient,
   GitHubPullRequestClient,
@@ -21,9 +22,9 @@ import {
   GroqCompletionClient,
 } from './reviewer/baseReviewer';
 import { ModelConcurrencyLimiter } from './reviewer/concurrencyLimiter';
-import { runPullRequestReview } from './reviewer/reviewAgent';
+import { PreloadedAgentResult, runPullRequestReview } from './reviewer/reviewAgent';
 import { sanitizeSingleLine } from './sanitizer';
-import { CheckRunConclusion, ReviewCoverage, ReviewErrorCode, ReviewResult } from './types';
+import { AgentId, CheckRunConclusion, ReviewCoverage, ReviewErrorCode, ReviewResult } from './types';
 
 export interface WorkerJobProgress {
   stage: string;
@@ -70,6 +71,7 @@ export interface WorkerJobDependencies {
   modelLimiter?: ModelConcurrencyLimiter;
   accountBudget?: DistributedTokenBudget;
   publishLock?: RedisPublishLockManager;
+  reviewStore?: ReviewPersistenceStore;
   redis?: Redis;
   queueConfig?: Pick<RedisQueueConfig, 'queuePrefix' | 'queueName'>;
   shutdownSignal?: AbortSignal;
@@ -306,6 +308,7 @@ export async function executeWorkerReviewJob(
   const initialProgress = readProgressObject(job.progress);
   let activeOwner = payload.repositoryOwner;
   let activeRepo = payload.repositoryName;
+  let activeReviewRunId: string | undefined;
   let activeCheckRunId =
     typeof initialProgress.checkRunId === 'number' && initialProgress.checkRunId > 0
       ? initialProgress.checkRunId
@@ -394,6 +397,19 @@ export async function executeWorkerReviewJob(
         }),
       });
       await clearPendingIfConfigured(deps, payload, jobId);
+      if (deps.reviewStore && activeReviewRunId) {
+        await deps.reviewStore
+          .markReviewRunTerminal({
+            installationId: payload.installationId,
+            reviewRunId: activeReviewRunId,
+            status: 'failed',
+            conclusion: 'failure',
+            checkRunId: activeCheckRunId,
+            errorCode: params.errorCode,
+            safeErrorMessage: params.safeMessage,
+          })
+          .catch(() => {});
+      }
       throw new UnrecoverableError(
         sanitizeSingleLine(`[${params.errorCode}] ${params.safeMessage}`, 250)
       );
@@ -456,6 +472,19 @@ export async function executeWorkerReviewJob(
         }),
       });
       await clearPendingIfConfigured(deps, payload, jobId);
+      if (deps.reviewStore && activeReviewRunId) {
+        await deps.reviewStore
+          .markReviewRunTerminal({
+            installationId: payload.installationId,
+            reviewRunId: activeReviewRunId,
+            status: 'failed',
+            conclusion: 'failure',
+            checkRunId: activeCheckRunId,
+            errorCode: params.errorCode,
+            safeErrorMessage: params.safeMessage,
+          })
+          .catch(() => {});
+      }
     } else {
       logger.log(
         `STAGE_RETRY_SCHEDULED ${logTag()} errorCode=${params.errorCode} attempt=${job.attemptsMade + 1}/${maxAttempts}`
@@ -638,7 +667,40 @@ export async function executeWorkerReviewJob(
       );
     }
 
-    // 5. Execute Phase 1 selection & Phase 3 multi-agent orchestration + mergeAgentFindings
+    // 4b. Initialize durable PostgreSQL review run and load any succeeded specialist results for retry reuse
+    let preloadedAgentResults: Partial<Record<AgentId, PreloadedAgentResult>> | undefined;
+    if (deps.reviewStore) {
+      try {
+        const startedRun = await deps.reviewStore.upsertReviewRunStart({
+          installationId: payload.installationId,
+          repositoryId: fetched.repoId ?? payload.repositoryId,
+          repositoryOwner: activeOwner,
+          repositoryName: activeRepo,
+          pullRequestNumber: payload.pullRequestNumber,
+          headSha: fetched.headSha,
+          bullmqJobId: jobId,
+          deliveryId: payload.deliveryId,
+          correlationId: payload.correlationId,
+          model: deps.config.groqModel,
+        });
+        activeReviewRunId = startedRun.reviewRunId;
+        preloadedAgentResults = startedRun.succeededAgents;
+        const reusedAgentsCount = Object.keys(preloadedAgentResults).length;
+        if (reusedAgentsCount > 0) {
+          logger.log(
+            `STAGE_DB_RETRY_REUSE ${logTag()} reviewRunId=${activeReviewRunId} reusedAgents=${reusedAgentsCount}`
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'PostgreSQL startup persistence failed.';
+        return await handleFailureWithTaxonomy({
+          errorCode: 'PROVIDER_ERROR',
+          safeMessage: `PostgreSQL review initialization failed: ${sanitizeSingleLine(msg, 180)}`,
+        });
+      }
+    }
+
+    // 5. Execute Phase 1 selection & Phase 3 multi-agent orchestration + deterministic Phase 5 aggregation
     const remainingDeadlineMs = Math.max(
       1,
       deps.config.reviewDeadlineMs - Math.max(0, nowFn() - reviewStartedAt)
@@ -659,6 +721,7 @@ export async function executeWorkerReviewJob(
         client: deps.groqClient,
         modelLimiter: deps.modelLimiter,
         accountBudget: deps.accountBudget,
+        ...(preloadedAgentResults ? { preloadedAgentResults } : {}),
         config: {
           model: deps.config.groqModel,
           useJsonMode: deps.config.groqUseJsonMode,
@@ -772,6 +835,17 @@ export async function executeWorkerReviewJob(
           ),
         });
         await clearPendingIfConfigured(deps, payload, jobId);
+        if (deps.reviewStore && activeReviewRunId) {
+          await deps.reviewStore
+            .markReviewRunTerminal({
+              installationId: payload.installationId,
+              reviewRunId: activeReviewRunId,
+              status: 'closed_pr',
+              conclusion: 'failure',
+              checkRunId: activeCheckRunId,
+            })
+            .catch(() => {});
+        }
         return {
           status: 'closed_pr',
           jobId,
@@ -793,6 +867,17 @@ export async function executeWorkerReviewJob(
           newerSha: liveHead.headSha,
         });
         await clearPendingIfConfigured(deps, payload, jobId);
+        if (deps.reviewStore && activeReviewRunId) {
+          await deps.reviewStore
+            .markReviewRunTerminal({
+              installationId: payload.installationId,
+              reviewRunId: activeReviewRunId,
+              status: 'superseded',
+              conclusion: 'cancelled',
+              checkRunId: activeCheckRunId,
+            })
+            .catch(() => {});
+        }
         return {
           status: 'superseded',
           jobId,
@@ -816,17 +901,40 @@ export async function executeWorkerReviewJob(
       })
     );
 
+    // 6b. Persist consolidated findings & agent provenance to PostgreSQL BEFORE Check Run publishing
+    const prebuiltOutput = buildCheckOutput(reviewResult, {
+      headSha: payload.headSha,
+      model: deps.config.groqModel,
+      durationMs,
+      maxAnnotations: deps.config.maxAnnotationsPerRun,
+    });
+
+    if (deps.reviewStore && activeReviewRunId) {
+      try {
+        await deps.reviewStore.persistReviewResultsBeforePublish({
+          installationId: payload.installationId,
+          reviewRunId: activeReviewRunId,
+          reviewResult,
+          summaryMarkdown: prebuiltOutput.summary,
+        });
+        logger.log(
+          `STAGE_PERSISTED_BEFORE_PUBLISH ${logTag()} reviewRunId=${activeReviewRunId} findings=${reviewResult.findings.length + reviewResult.unanchored.length}`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'PostgreSQL persistence failed.';
+        return await handleFailureWithTaxonomy({
+          errorCode: 'PROVIDER_ERROR',
+          safeMessage: `PostgreSQL persistence failed before publishing: ${sanitizeSingleLine(msg, 180)}`,
+        });
+      }
+    }
+
     // 7. Publish Check Run & annotations per Phase 2 rules
-    let conclusion: CheckRunConclusion | undefined;
+    let conclusion: CheckRunConclusion | undefined = prebuiltOutput.conclusion;
     let postedAnnotations = 0;
 
     if (deps.config.checkRunEnabled && activeCheckRunId !== undefined) {
-      const output = buildCheckOutput(reviewResult, {
-        headSha: payload.headSha,
-        model: deps.config.groqModel,
-        durationMs,
-        maxAnnotations: deps.config.maxAnnotationsPerRun,
-      });
+      const output = prebuiltOutput;
       const publishOutcome = await deps.publisher.completeCheckRun({
         installationId: payload.installationId,
         owner: activeOwner,
@@ -861,6 +969,20 @@ export async function executeWorkerReviewJob(
       }
       conclusion = output.conclusion;
       postedAnnotations = publishOutcome.postedAnnotations;
+    }
+
+    if (deps.reviewStore && activeReviewRunId) {
+      await deps.reviewStore
+        .markReviewRunPublished({
+          installationId: payload.installationId,
+          reviewRunId: activeReviewRunId,
+          checkRunId: activeCheckRunId,
+          conclusion: conclusion ?? prebuiltOutput.conclusion,
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.error(`Failed to mark review_run published: ${sanitizeSingleLine(msg, 160)}`);
+        });
     }
 
     await safeUpdateProgress(job, {

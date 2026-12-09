@@ -443,6 +443,10 @@ export class RedisCheckRunStateStore implements CheckRunStateStore {
     return 'untracked';
   }
 
+  async releaseCompletionClaim(checkRunId: number): Promise<void> {
+    await this.redis.hdel(this.completedKey(), String(checkRunId));
+  }
+
   async claimAllOpen(): Promise<OpenCheckRunEntry[]> {
     const entries = await this.listOpen();
     const claimed: OpenCheckRunEntry[] = [];

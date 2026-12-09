@@ -32,7 +32,7 @@ import {
   ModelConcurrencyLimiter,
 } from './concurrencyLimiter';
 import { routeFilesForAgent } from './fileRouter';
-import { MAX_UNANCHORED_FINDINGS } from './responseValidator';
+import { aggregateReviewFindings } from './aggregator';
 
 export type {
   GroqCompletionClient,
@@ -86,46 +86,17 @@ function compareFindingStrength(a: ReviewFinding, b: ReviewFinding): number {
 }
 
 /**
- * Basic interim merge: groups by file/line, removes exact duplicate findings while
- * retaining the stronger entry and preserving agent/prompt provenance.
+ * Deterministic multi-agent consolidation wrapper preserving Phase 3 compatibility.
  */
 export function mergeAgentFindings(
   findings: ReviewFinding[],
   isUnanchored: boolean
 ): ReviewFinding[] {
-  const deduped = new Map<string, ReviewFinding>();
-
-  for (const finding of findings) {
-    const locationKey = isUnanchored ? 'unanchored' : String(finding.line ?? 'unanchored');
-    const key = `${finding.filename.toLowerCase()}::${locationKey}::${normalizeFindingKeyText(finding.message)}`;
-    const existing = deduped.get(key);
-    if (!existing || compareFindingStrength(finding, existing) > 0) {
-      deduped.set(key, finding);
-    }
-  }
-
-  const values = Array.from(deduped.values());
-  values.sort((a, b) => {
-    const fileDiff = a.filename.localeCompare(b.filename, 'en');
-    if (fileDiff !== 0) return fileDiff;
-    const lineDiff = (a.line ?? Number.MAX_SAFE_INTEGER) - (b.line ?? Number.MAX_SAFE_INTEGER);
-    if (lineDiff !== 0) return lineDiff;
-    const strength = compareFindingStrength(b, a);
-    if (strength !== 0) return strength;
-    return a.message.localeCompare(b.message, 'en');
+  const aggregated = aggregateReviewFindings({
+    anchored: isUnanchored ? [] : findings,
+    unanchored: isUnanchored ? findings : [],
   });
-
-  if (!isUnanchored || values.length <= MAX_UNANCHORED_FINDINGS) {
-    return values;
-  }
-
-  return [...values]
-    .sort((a, b) => {
-      const strength = compareFindingStrength(b, a);
-      if (strength !== 0) return strength;
-      return a.filename.localeCompare(b.filename, 'en');
-    })
-    .slice(0, MAX_UNANCHORED_FINDINGS);
+  return isUnanchored ? aggregated.unanchored : aggregated.findings;
 }
 
 /**
@@ -403,6 +374,12 @@ async function runSingleSpecialistAgent(params: {
   };
 }
 
+export interface PreloadedAgentResult {
+  report: AgentExecutionReport;
+  anchored: ReviewFinding[];
+  unanchored: ReviewFinding[];
+}
+
 export async function runPullRequestReview(
   input: ReviewInput,
   options: {
@@ -413,6 +390,7 @@ export async function runPullRequestReview(
     signal?: AbortSignal;
     modelLimiter?: ModelConcurrencyLimiter;
     accountBudget?: DistributedTokenBudget;
+    preloadedAgentResults?: Partial<Record<AgentId, PreloadedAgentResult>>;
   }
 ): Promise<ReviewResult> {
   const nowFn = options.config.nowFn ?? (() => Date.now());
@@ -488,8 +466,19 @@ export async function runPullRequestReview(
     outputPer1MTokens: options.config.modelOutputCostPer1MTokens ?? 0.6,
   };
 
+  const agentsToBudget = plannedEntries
+    .filter((entry) => {
+      const preloaded = options.preloadedAgentResults?.[entry.agent.id];
+      return !(
+        preloaded &&
+        preloaded.report.status === 'succeeded' &&
+        preloaded.report.promptVersion === entry.agent.promptVersion
+      );
+    })
+    .map((e) => e.work);
+
   const budgetAllocation = planAgentBudgetAllocation({
-    plannedAgents: plannedEntries.map((e) => e.work),
+    plannedAgents: agentsToBudget,
     tokenCap,
     costCapUsd,
     maxModelOutputTokens: options.config.maxModelOutputTokens,
@@ -511,9 +500,35 @@ export async function runPullRequestReview(
   });
 
   const reportsById = new Map<AgentId, AgentExecutionReport>();
+  const agentResults = new Map<AgentId, SingleAgentExecutionResult>();
   const dispatchQueue: AgentPlanEntry[] = [];
 
   for (const entry of plannedEntries) {
+    const preloaded = options.preloadedAgentResults?.[entry.agent.id];
+    if (
+      preloaded &&
+      preloaded.report.status === 'succeeded' &&
+      preloaded.report.promptVersion === entry.agent.promptVersion
+    ) {
+      const completedSet = new Set<string>();
+      for (const batch of entry.work.batches) {
+        for (const file of batch.files) {
+          completedSet.add(file.filename);
+        }
+      }
+      reportsById.set(entry.agent.id, preloaded.report);
+      agentResults.set(entry.agent.id, {
+        report: preloaded.report,
+        anchored: preloaded.anchored,
+        unanchored: preloaded.unanchored,
+        completedFiles: completedSet,
+        truncatedFiles: new Set<string>(),
+        failedFiles: new Map<string, string>(),
+        budgetSkipped: false,
+      });
+      continue;
+    }
+
     const estTokens = budgetAllocation.estimatedTokensByAgent.get(entry.agent.id) ?? 0;
     if (entry.work.batches.length === 0) {
       reportsById.set(entry.agent.id, {
@@ -546,8 +561,12 @@ export async function runPullRequestReview(
     dispatchQueue.push(entry);
   }
 
-  // If zero agents had batches (e.g. only policy-excluded or unparseable files), return without calling Groq.
-  if (dispatchQueue.length === 0 && budgetAllocation.skippedAgents.length === 0) {
+  // If zero agents had batches (e.g. only policy-excluded, preloaded, or unparseable files), return without calling Groq.
+  if (
+    dispatchQueue.length === 0 &&
+    budgetAllocation.skippedAgents.length === 0 &&
+    agentResults.size === 0
+  ) {
     const orderedReports = specialists.map((a) => reportsById.get(a.id)!);
     return {
       status: 'success',
@@ -583,7 +602,6 @@ export async function runPullRequestReview(
       maxConcurrentObserved = count;
     }
   };
-  const agentResults = new Map<AgentId, SingleAgentExecutionResult>();
   let nextQueueIdx = 0;
   const workerCount = Math.min(limiter.getMaxConcurrent(), Math.max(1, dispatchQueue.length));
 
@@ -768,12 +786,17 @@ export async function runPullRequestReview(
     failedReports.length > 0;
 
   const budgetSummary = budgetTracker.getSummary();
+  const aggregated = aggregateReviewFindings({
+    anchored: allAnchored,
+    unanchored: allUnanchored,
+    reviewFiles: input.files,
+  });
 
   return {
     status: 'success',
     headSha: options.headSha,
-    findings: mergeAgentFindings(allAnchored, false),
-    unanchored: mergeAgentFindings(allUnanchored, true),
+    findings: aggregated.findings,
+    unanchored: aggregated.unanchored,
     skippedFiles: extraSkippedFiles,
     coverage: {
       status: isPartial ? 'PARTIAL' : 'FULL',
@@ -811,5 +834,6 @@ export async function runPullRequestReview(
       maxConcurrentModelCallsObserved: maxConcurrentObserved,
       maxConcurrentModelCallsLimit: limiter.getMaxConcurrent(),
     },
+    aggregation: aggregated.metadata,
   };
 }

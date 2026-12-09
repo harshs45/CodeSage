@@ -1,5 +1,18 @@
 import express, { NextFunction, Request, Response } from 'express';
-import { ApiConfig } from './config';
+import { Pool } from 'pg';
+import { ApiConfig, isLoopbackHost } from './config';
+import { redactDatabaseUrl } from './db/pool';
+import {
+  DashboardOverviewData,
+  ListPullRequestReviewsOptions,
+  ListPullRequestReviewsResult,
+  PgReviewStore,
+  PullRequestCoverageFilter,
+  PullRequestReviewDetailResult,
+  PullRequestReviewStatusFilter,
+  PullRequestSortBy,
+  PullRequestSortOrder,
+} from './db/reviewRepository';
 import {
   enqueueReviewJob,
   EnqueueReviewOutcome,
@@ -27,9 +40,38 @@ export interface ReadinessStatus {
   worker: 'online' | 'offline';
 }
 
+export interface DashboardInfrastructureStatus {
+  api: 'ok';
+  postgresql: 'connected' | 'unavailable';
+  redis: 'connected' | 'unavailable';
+  worker: 'online' | 'offline' | 'unknown';
+}
+
+export interface DashboardOverviewResponse extends DashboardOverviewData {
+  generatedAt: string;
+  infrastructure: DashboardInfrastructureStatus;
+}
+
+export interface DashboardPullRequestsResponse extends ListPullRequestReviewsResult {
+  generatedAt: string;
+}
+
+export interface DashboardPullRequestDetailResponse extends PullRequestReviewDetailResult {
+  generatedAt: string;
+}
+
 export interface AppDependencies {
   config: ApiConfig;
   queueHandle?: ReviewQueueHandle;
+  dbPool?: Pool;
+  getOverviewDataFn?: (options: { recentLimit: number }) => Promise<DashboardOverviewData>;
+  listPullRequestsFn?: (
+    options: ListPullRequestReviewsOptions
+  ) => Promise<ListPullRequestReviewsResult>;
+  getPullRequestDetailFn?: (options: {
+    reviewRunId: string;
+    installationId?: number;
+  }) => Promise<PullRequestReviewDetailResult | null>;
   enqueueFn?: (payload: ReviewJobPayload) => Promise<EnqueueReviewOutcome>;
   readinessCheckFn?: () => Promise<ReadinessStatus>;
   readyCacheTtlMs?: number;
@@ -77,6 +119,48 @@ async function pingWithTimeout(
       clearTimeout(timer);
     }
   }
+}
+
+function extractHostWithoutPort(rawHostHeader: string | undefined): string | null {
+  if (!rawHostHeader) {
+    return null;
+  }
+  const trimmed = rawHostHeader.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const endIdx = trimmed.indexOf(']');
+    return endIdx > 0 ? trimmed.slice(1, endIdx) : null;
+  }
+  const colonIdx = trimmed.indexOf(':');
+  return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) {
+    return false;
+  }
+  const normalized = remoteAddress.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1'
+  );
+}
+
+function isLocalLoopbackRequest(req: Request): boolean {
+  if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined) {
+    return false;
+  }
+  if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+    return false;
+  }
+  const rawHostHeader = req.headers.host;
+  if (rawHostHeader !== undefined) {
+    const host = extractHostWithoutPort(rawHostHeader);
+    if (!host || !isLoopbackHost(host)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function createApp(deps: AppDependencies): CodeSageApp {
@@ -147,6 +231,249 @@ export function createApp(deps: AppDependencies): CodeSageApp {
       redis: status.redis,
       worker: status.worker,
     });
+  });
+
+  // Local-development-only, read-only dashboard overview API (disabled by default; never public).
+  app.get('/api/overview', async (req: Request, res: Response) => {
+    if (deps.config.dashboardApiEnabled !== true) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+
+    if (!isLocalLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'Dashboard API is restricted to localhost' });
+    }
+
+    const rawLimit = req.query.limit;
+    let recentLimit = 10;
+    if (rawLimit !== undefined) {
+      const limitStr = typeof rawLimit === 'string' ? rawLimit.trim() : '';
+      const parsed = Number(limitStr);
+      if (!/^\d+$/.test(limitStr) || !Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
+        return res.status(400).json({
+          error: 'Invalid limit parameter: expected an integer between 1 and 50.',
+        });
+      }
+      recentLimit = parsed;
+    }
+
+    if (!deps.getOverviewDataFn && !deps.dbPool) {
+      return res.status(503).json({ error: 'Overview database is not configured' });
+    }
+
+    try {
+      const overviewPromise = deps.getOverviewDataFn
+        ? deps.getOverviewDataFn({ recentLimit })
+        : new PgReviewStore(deps.dbPool!).getDashboardOverview({ recentLimit });
+
+      const infraPromise = (async (): Promise<{
+        redis: 'connected' | 'unavailable';
+        worker: 'online' | 'offline' | 'unknown';
+      }> => {
+        if (!deps.queueHandle) {
+          return { redis: 'unavailable', worker: 'unknown' };
+        }
+        const redisOk = await pingWithTimeout(deps.queueHandle, deps.config.readyCheckTimeoutMs);
+        if (!redisOk) {
+          return { redis: 'unavailable', worker: 'unknown' };
+        }
+        const worker = await readWorkerHeartbeatStatus(
+          deps.queueHandle.connection,
+          deps.config.redis
+        );
+        return { redis: 'connected', worker };
+      })();
+
+      const [overviewData, infraStatus] = await Promise.all([overviewPromise, infraPromise]);
+
+      const payload: DashboardOverviewResponse = {
+        generatedAt: new Date().toISOString(),
+        ...overviewData,
+        infrastructure: {
+          api: 'ok',
+          postgresql: 'connected',
+          redis: infraStatus.redis,
+          worker: infraStatus.worker,
+        },
+      };
+
+      return res.status(200).json(payload);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Database overview error';
+      const safeReason = sanitizeSingleLine(redactDatabaseUrl(rawMsg), 200);
+      logger.error(`DASHBOARD_OVERVIEW_ERROR reason="${safeReason}"`);
+      return res.status(503).json({ error: 'Overview data temporarily unavailable' });
+    }
+  });
+
+  const ALLOWED_PR_STATUSES = new Set<PullRequestReviewStatusFilter>([
+    'all',
+    'in_progress',
+    'completed',
+    'failed',
+    'superseded',
+    'interrupted',
+    'closed_pr',
+    'expired',
+  ]);
+  const ALLOWED_PR_COVERAGE = new Set<PullRequestCoverageFilter>(['all', 'FULL', 'PARTIAL']);
+  const ALLOWED_PR_SORT_BY = new Set<PullRequestSortBy>(['recent', 'findings', 'pr_number']);
+  const ALLOWED_PR_SORT_ORDER = new Set<PullRequestSortOrder>(['asc', 'desc']);
+  const REVIEW_RUN_UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  // Local-development-only, read-only Pull Requests list endpoint.
+  app.get('/api/pull-requests', async (req: Request, res: Response) => {
+    if (deps.config.dashboardApiEnabled !== true) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    if (!isLocalLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'Dashboard API is restricted to localhost' });
+    }
+
+    let page = 1;
+    if (req.query.page !== undefined) {
+      const pageStr = typeof req.query.page === 'string' ? req.query.page.trim() : '';
+      const parsed = Number(pageStr);
+      if (!/^\d+$/.test(pageStr) || !Number.isInteger(parsed) || parsed < 1 || parsed > 10000) {
+        return res.status(400).json({
+          error: 'Invalid page parameter: expected an integer between 1 and 10000.',
+        });
+      }
+      page = parsed;
+    }
+
+    let pageSize = 20;
+    if (req.query.pageSize !== undefined) {
+      const sizeStr = typeof req.query.pageSize === 'string' ? req.query.pageSize.trim() : '';
+      const parsed = Number(sizeStr);
+      if (!/^\d+$/.test(sizeStr) || !Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
+        return res.status(400).json({
+          error: 'Invalid pageSize parameter: expected an integer between 1 and 50.',
+        });
+      }
+      pageSize = parsed;
+    }
+
+    let q: string | undefined;
+    if (req.query.q !== undefined) {
+      if (typeof req.query.q !== 'string') {
+        return res.status(400).json({ error: 'Invalid q parameter: expected a string.' });
+      }
+      const trimmedQ = req.query.q.trim();
+      if (trimmedQ.length > 100) {
+        return res.status(400).json({ error: 'Invalid q parameter: max length is 100 characters.' });
+      }
+      if (trimmedQ.length > 0) {
+        q = trimmedQ;
+      }
+    }
+
+    let status: PullRequestReviewStatusFilter = 'all';
+    if (req.query.status !== undefined) {
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+      if (!ALLOWED_PR_STATUSES.has(rawStatus as PullRequestReviewStatusFilter)) {
+        return res.status(400).json({ error: 'Invalid status filter.' });
+      }
+      status = rawStatus as PullRequestReviewStatusFilter;
+    }
+
+    let coverage: PullRequestCoverageFilter = 'all';
+    if (req.query.coverage !== undefined) {
+      const rawCoverage = typeof req.query.coverage === 'string' ? req.query.coverage.trim() : '';
+      if (!ALLOWED_PR_COVERAGE.has(rawCoverage as PullRequestCoverageFilter)) {
+        return res.status(400).json({ error: 'Invalid coverage filter.' });
+      }
+      coverage = rawCoverage as PullRequestCoverageFilter;
+    }
+
+    let sortBy: PullRequestSortBy = 'recent';
+    if (req.query.sortBy !== undefined) {
+      const rawSortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : '';
+      if (!ALLOWED_PR_SORT_BY.has(rawSortBy as PullRequestSortBy)) {
+        return res.status(400).json({ error: 'Invalid sortBy parameter.' });
+      }
+      sortBy = rawSortBy as PullRequestSortBy;
+    }
+
+    let sortOrder: PullRequestSortOrder = 'desc';
+    if (req.query.sortOrder !== undefined) {
+      const rawOrder = typeof req.query.sortOrder === 'string' ? req.query.sortOrder.trim() : '';
+      if (!ALLOWED_PR_SORT_ORDER.has(rawOrder as PullRequestSortOrder)) {
+        return res.status(400).json({ error: 'Invalid sortOrder parameter.' });
+      }
+      sortOrder = rawOrder as PullRequestSortOrder;
+    }
+
+    if (!deps.listPullRequestsFn && !deps.dbPool) {
+      return res.status(503).json({ error: 'Pull requests database is not configured' });
+    }
+
+    try {
+      const queryOpts: ListPullRequestReviewsOptions = {
+        page,
+        pageSize,
+        ...(q !== undefined ? { q } : {}),
+        status,
+        coverage,
+        sortBy,
+        sortOrder,
+      };
+      const data = deps.listPullRequestsFn
+        ? await deps.listPullRequestsFn(queryOpts)
+        : await new PgReviewStore(deps.dbPool!).listPullRequestReviews(queryOpts);
+
+      const responseBody: DashboardPullRequestsResponse = {
+        generatedAt: new Date().toISOString(),
+        ...data,
+      };
+      return res.status(200).json(responseBody);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Database query error';
+      const safeReason = sanitizeSingleLine(redactDatabaseUrl(rawMsg), 200);
+      logger.error(`DASHBOARD_PULL_REQUESTS_ERROR reason="${safeReason}"`);
+      return res.status(503).json({ error: 'Pull requests data temporarily unavailable' });
+    }
+  });
+
+  // Local-development-only, read-only Pull Request review detail endpoint.
+  app.get('/api/pull-requests/:reviewRunId', async (req: Request, res: Response) => {
+    if (deps.config.dashboardApiEnabled !== true) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    if (!isLocalLoopbackRequest(req)) {
+      return res.status(403).json({ error: 'Dashboard API is restricted to localhost' });
+    }
+
+    const reviewRunId =
+      typeof req.params.reviewRunId === 'string' ? req.params.reviewRunId.trim() : '';
+    if (!REVIEW_RUN_UUID_REGEX.test(reviewRunId)) {
+      return res.status(400).json({ error: 'Invalid reviewRunId: expected a valid UUID.' });
+    }
+
+    if (!deps.getPullRequestDetailFn && !deps.dbPool) {
+      return res.status(503).json({ error: 'Pull requests database is not configured' });
+    }
+
+    try {
+      const detail = deps.getPullRequestDetailFn
+        ? await deps.getPullRequestDetailFn({ reviewRunId })
+        : await new PgReviewStore(deps.dbPool!).getPullRequestReviewDetail({ reviewRunId });
+
+      if (!detail) {
+        return res.status(404).json({ error: 'Pull request review not found' });
+      }
+
+      const responseBody: DashboardPullRequestDetailResponse = {
+        generatedAt: new Date().toISOString(),
+        ...detail,
+      };
+      return res.status(200).json(responseBody);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Database detail query error';
+      const safeReason = sanitizeSingleLine(redactDatabaseUrl(rawMsg), 200);
+      logger.error(`DASHBOARD_PULL_REQUEST_DETAIL_ERROR reason="${safeReason}"`);
+      return res.status(503).json({ error: 'Pull request detail temporarily unavailable' });
+    }
   });
 
   // Capture exact raw request bytes on the webhook route before any JSON parsing.

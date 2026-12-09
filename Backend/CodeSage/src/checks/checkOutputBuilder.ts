@@ -215,12 +215,26 @@ function conclusionMeaningText(
   return 'Advisory check: full coverage completed with non-critical findings only.';
 }
 
+function formatAgentAttributionTag(finding: ReviewFinding): string {
+  const uniqueAgents =
+    finding.sources && finding.sources.length > 1
+      ? Array.from(new Set(finding.sources.map((s) => s.agentId)))
+      : finding.agentId
+        ? [finding.agentId]
+        : [];
+  if (uniqueAgents.length === 0) {
+    return finding.hasConflict ? ' [conflict]' : '';
+  }
+  const conflictSuffix = finding.hasConflict ? ' [conflict]' : '';
+  return ` [${sanitizeMarkdownText(uniqueAgents.join('+'), 60)}]${conflictSuffix}`;
+}
+
 function buildAnnotationFromFinding(finding: ReviewFinding): CheckAnnotationInput | null {
   if (finding.line === null || !Number.isInteger(finding.line) || finding.line < 1) {
     return null;
   }
   const safePath = sanitizeAnnotationText(finding.filename, 500);
-  const agentTag = finding.agentId ? ` [${finding.agentId}]` : '';
+  const agentTag = formatAgentAttributionTag(finding);
   const title = sanitizeAnnotationText(
     `[${finding.severity.toUpperCase()}] ${finding.category}${agentTag} (confidence: ${finding.confidence})`,
     MAX_ANNOTATION_TITLE_LENGTH
@@ -359,8 +373,12 @@ export function buildCheckOutput(
   if (sortedAnchored.length > 0) {
     const topItems = sortedAnchored.slice(0, 15).map((f, idx) => {
       const loc = `${inlineCode(f.filename)}:${f.line ?? 'unanchored'}`;
-      const agentTag = f.agentId ? ` [${sanitizeMarkdownText(f.agentId, 30)}]` : '';
-      return `${idx + 1}. **[${f.severity.toUpperCase()}]** [${f.category}]${agentTag} (confidence: ${f.confidence}) ${loc} — ${sanitizeMarkdownText(f.message, 300)}`;
+      const agentTag = formatAgentAttributionTag(f);
+      const conflictNote =
+        f.hasConflict && f.conflictNote
+          ? ` (${sanitizeMarkdownText(f.conflictNote, 180)})`
+          : '';
+      return `${idx + 1}. **[${f.severity.toUpperCase()}]** [${f.category}]${agentTag} (confidence: ${f.confidence}) ${loc} — ${sanitizeMarkdownText(f.message, 300)}${conflictNote}`;
     });
     summaryOptional.push(`### Top Anchored Findings\n${topItems.join('\n')}`);
   }
@@ -369,7 +387,7 @@ export function buildCheckOutput(
     const sortedUnanchored = sortFindingsDeterministically(result.unanchored);
     const unanchoredItems = sortedUnanchored.map((f, idx) => {
       const lineHint = f.line !== null ? ` (reported line ${f.line}, not mapped to an added line)` : ' (not mapped to a changed line)';
-      const agentTag = f.agentId ? ` [${sanitizeMarkdownText(f.agentId, 30)}]` : '';
+      const agentTag = formatAgentAttributionTag(f);
       return `${idx + 1}. **[${f.severity.toUpperCase()}]** [${f.category}]${agentTag} (confidence: ${f.confidence}) ${inlineCode(f.filename)}${lineHint} — ${sanitizeMarkdownText(f.message, 400)}`;
     });
     summaryOptional.push(

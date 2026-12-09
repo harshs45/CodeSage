@@ -41,6 +41,7 @@ export interface CheckRunStateStore {
   unregister(checkRunId: number): void | Promise<void>;
   isCompleted(checkRunId: number): boolean | Promise<boolean>;
   claimCompletion(checkRunId: number): CheckRunCompletionClaim | Promise<CheckRunCompletionClaim>;
+  releaseCompletionClaim?(checkRunId: number): void | Promise<void>;
   claimAllOpen(): OpenCheckRunEntry[] | Promise<OpenCheckRunEntry[]>;
   listOpen(): OpenCheckRunEntry[] | Promise<OpenCheckRunEntry[]>;
   getCheckRunIdForReview?(identity: {
@@ -85,6 +86,10 @@ export class OpenCheckRunRegistry implements CheckRunStateStore {
       return 'claimed';
     }
     return 'untracked';
+  }
+
+  releaseCompletionClaim(checkRunId: number): void {
+    this.completedIds.delete(checkRunId);
   }
 
   /**
@@ -977,6 +982,9 @@ export class CheckRunPublisher {
         this.logger.error(
           `CHECK_RUN_COMPLETE_FAILED checkRunId=${params.checkRunId} delivery=${sanitizeSingleLine(params.deliveryId, 80)}: ${classified.safeMessage}`
         );
+        if (this.registry.releaseCompletionClaim) {
+          await this.registry.releaseCompletionClaim(params.checkRunId);
+        }
         await this.registry.unregister(params.checkRunId);
         return {
           status: 'failed',

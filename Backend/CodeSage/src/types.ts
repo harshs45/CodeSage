@@ -35,6 +35,38 @@ export interface ReviewInput {
   files: ReviewFile[];
 }
 
+export interface FindingSourceAttribution {
+  agentId: AgentId;
+  promptVersion: string;
+  severity: Severity;
+  confidence: Confidence;
+  category: FindingCategory;
+  line: number | null;
+  message: string;
+  suggestion: string;
+}
+
+export interface FilteredFindingAudit {
+  agentId?: AgentId;
+  promptVersion?: string;
+  filename: string;
+  line: number | null;
+  severity: Severity;
+  confidence: Confidence;
+  category: FindingCategory;
+  reason: string;
+}
+
+export interface AggregationMetadata {
+  rawFindingsCount: number;
+  consolidatedFindingsCount: number;
+  filteredOutCount: number;
+  revalidatedToUnanchoredCount: number;
+  droppedInvalidFileCount: number;
+  conflictCount: number;
+  filteredFindings: FilteredFindingAudit[];
+}
+
 export interface ReviewFinding {
   severity: Severity;
   category: FindingCategory;
@@ -45,6 +77,10 @@ export interface ReviewFinding {
   confidence: Confidence;
   agentId?: AgentId;
   promptVersion?: string;
+  sources?: FindingSourceAttribution[];
+  agreementCount?: number;
+  hasConflict?: boolean;
+  conflictNote?: string;
 }
 
 export interface SkippedFile {
@@ -137,6 +173,7 @@ export type ReviewResult =
       usage?: ReviewUsage;
       agentReports?: AgentExecutionReport[];
       budget?: ReviewBudgetReport;
+      aggregation?: AggregationMetadata;
     }
   | {
       status: 'failed';

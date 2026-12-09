@@ -2,8 +2,11 @@ import crypto from 'node:crypto';
 import 'dotenv/config';
 import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
+import { Pool } from 'pg';
 import { CheckRunPublisher } from './checks/checkRunPublisher';
 import { loadWorkerConfig, WorkerConfig } from './config';
+import { closeDatabasePool, createDatabasePool, redactDatabaseUrl } from './db/pool';
+import { PgReviewStore } from './db/reviewRepository';
 import {
   createGitHubClients,
   GitHubChecksClient,
@@ -54,6 +57,8 @@ export interface ReviewWorkerRuntime {
   accountBudget: RedisGroqAccountBudget;
   publishLock: RedisPublishLockManager;
   stateStore: RedisCheckRunStateStore;
+  dbPool?: Pool;
+  reviewStore?: PgReviewStore;
   close: (reason?: string) => Promise<void>;
 }
 
@@ -184,6 +189,14 @@ export async function createReviewWorkerRuntime(options: {
     logger,
   };
 
+  let dbPool: Pool | undefined;
+  let reviewStore: PgReviewStore | undefined;
+  if (config.database) {
+    dbPool = createDatabasePool(config.database, logger);
+    reviewStore = new PgReviewStore(dbPool);
+    deps.reviewStore = reviewStore;
+  }
+
   if (options.enableReconcilerScheduler !== false) {
     await registerReconcilerScheduler(queue, config).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -307,6 +320,7 @@ export async function createReviewWorkerRuntime(options: {
       await accountBudget.releaseAllOwned().catch(() => {});
       await clearWorkerHeartbeat(commandConnection, config.redis);
       await queue.close().catch(() => {});
+      await closeDatabasePool(dbPool, Math.min(1500, graceMs));
       await closeRedisConnection(workerConnection, Math.min(1500, graceMs));
       await closeRedisConnection(commandConnection, Math.min(1500, graceMs));
     })();
@@ -324,6 +338,8 @@ export async function createReviewWorkerRuntime(options: {
     accountBudget,
     publishLock,
     stateStore,
+    ...(dbPool ? { dbPool } : {}),
+    ...(reviewStore ? { reviewStore } : {}),
     close,
   };
 }
@@ -370,6 +386,9 @@ async function runCli(): Promise<void> {
     `Runtime: node=${process.version} appId=${config.githubAppId} queue=${config.redis.queueName} prefix=${config.redis.queuePrefix ?? 'bull'}`
   );
   console.log(`Redis: ${redactRedisUrl(config.redis.redisUrl)}`);
+  console.log(
+    `Database: ${config.database ? redactDatabaseUrl(config.database.databaseUrl) : 'disabled (DATABASE_URL not set)'}`
+  );
   console.log(
     `Limits: workerConcurrency=${config.workerConcurrency} queueGlobalConcurrency=${config.queueGlobalConcurrency} maxModelCalls=${config.maxConcurrentModelCalls} reviewTokenBudget=${config.maxReviewTokenBudget} groqTpm=${config.groqTpmLimit ?? 'unset'} groqRpm=${config.groqRpmLimit ?? 'unset'}`
   );

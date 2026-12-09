@@ -27,6 +27,19 @@ export const DEFAULT_WORKER_HEARTBEAT_TTL_SEC = 60;
 export const DEFAULT_READY_CHECK_TIMEOUT_MS = 2_000;
 export const DEFAULT_RECOVERY_MAX_DELIVERIES = 25;
 export const DEFAULT_RECOVERY_LOOKBACK_HOURS = 72;
+export const DEFAULT_DATABASE_POOL_MAX = 10;
+export const DEFAULT_DATABASE_CONNECT_TIMEOUT_MS = 5_000;
+export const DEFAULT_DATABASE_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_DATABASE_STATEMENT_TIMEOUT_MS = 15_000;
+
+export interface DatabaseConfig {
+  databaseUrl: string;
+  ssl?: boolean;
+  poolMax: number;
+  connectionTimeoutMs: number;
+  idleTimeoutMs: number;
+  statementTimeoutMs: number;
+}
 
 export interface RedisQueueConfig {
   redisUrl: string;
@@ -47,6 +60,9 @@ export interface ApiConfig {
   readyCheckTimeoutMs: number;
   workerHeartbeatTtlSec: number;
   redis: RedisQueueConfig;
+  dashboardApiEnabled?: boolean;
+  dashboardBindHost?: string;
+  database?: DatabaseConfig;
 }
 
 export interface WorkerConfig {
@@ -95,6 +111,7 @@ export interface WorkerConfig {
   recoveryMaxDeliveries: number;
   recoveryLookbackHours: number;
   redis: RedisQueueConfig;
+  database?: DatabaseConfig;
 }
 
 export interface AppConfig {
@@ -371,6 +388,15 @@ export function loadRedisQueueConfig(
   };
 }
 
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1'
+  );
+}
+
 /**
  * Loads configuration for the Render HTTP webhook/health API process.
  * Intentionally never requires or reads GITHUB_PRIVATE_KEY or GROQ_API_KEY.
@@ -388,6 +414,34 @@ export function loadApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     redis = loadRedisQueueConfig(env, { requireRedisUrl: true });
   }
 
+  const dashboardApiEnabled = parseBooleanEnv(env, 'DASHBOARD_API_ENABLED', false);
+  let dashboardBindHost: string | undefined;
+  let database: DatabaseConfig | undefined;
+
+  if (dashboardApiEnabled) {
+    const nodeEnv = env.NODE_ENV?.trim().toLowerCase();
+    const isRenderEnv = env.RENDER?.trim().toLowerCase() === 'true' || Boolean(env.RENDER_SERVICE_ID?.trim());
+    if (nodeEnv === 'production' || isRenderEnv) {
+      throw new Error(
+        'DASHBOARD_API_ENABLED cannot be enabled in production or Render environments (local development only).'
+      );
+    }
+
+    const rawBindHost = env.API_HOST?.trim() || '127.0.0.1';
+    if (!isLoopbackHost(rawBindHost)) {
+      throw new Error(
+        'DASHBOARD_API_ENABLED=true requires API_HOST to be a loopback address (127.0.0.1, localhost, or ::1).'
+      );
+    }
+    dashboardBindHost = rawBindHost;
+
+    if (!env.DATABASE_URL || env.DATABASE_URL.trim().length === 0) {
+      missing.push('DATABASE_URL');
+    } else {
+      database = loadDatabaseConfig(env, { requireDatabaseUrl: true });
+    }
+  }
+
   if (missing.length > 0) {
     throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
   }
@@ -400,6 +454,84 @@ export function loadApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     readyCheckTimeoutMs: parsePositiveInt(env, 'READY_CHECK_TIMEOUT_MS', DEFAULT_READY_CHECK_TIMEOUT_MS, 10000),
     workerHeartbeatTtlSec: parsePositiveInt(env, 'WORKER_HEARTBEAT_TTL_SEC', DEFAULT_WORKER_HEARTBEAT_TTL_SEC, 600),
     redis: redis!,
+    ...(dashboardApiEnabled ? { dashboardApiEnabled: true } : { dashboardApiEnabled: false }),
+    ...(dashboardBindHost !== undefined ? { dashboardBindHost } : {}),
+    ...(database !== undefined ? { database } : {}),
+  };
+}
+
+function parseOptionalBooleanEnv(
+  env: NodeJS.ProcessEnv,
+  name: string
+): boolean | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+    return false;
+  }
+  throw new Error(`Invalid configuration for ${name}: expected "true" or "false".`);
+}
+
+export function loadDatabaseConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { requireDatabaseUrl?: boolean } = {}
+): DatabaseConfig | undefined {
+  const requireDatabaseUrl = options.requireDatabaseUrl ?? true;
+  const rawUrl = env.DATABASE_URL?.trim();
+
+  if (!rawUrl || rawUrl.length === 0) {
+    if (requireDatabaseUrl) {
+      throw new Error('Missing required environment variables: DATABASE_URL');
+    }
+    return undefined;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error(
+      'Invalid configuration for DATABASE_URL: expected a valid postgres:// or postgresql:// URL.'
+    );
+  }
+
+  if (
+    (parsedUrl.protocol !== 'postgres:' && parsedUrl.protocol !== 'postgresql:') ||
+    !parsedUrl.hostname
+  ) {
+    throw new Error(
+      'Invalid configuration for DATABASE_URL: protocol must be postgres:// or postgresql:// with a non-empty host.'
+    );
+  }
+
+  return {
+    databaseUrl: rawUrl,
+    ssl: parseOptionalBooleanEnv(env, 'DATABASE_SSL'),
+    poolMax: parsePositiveInt(env, 'DATABASE_POOL_MAX', DEFAULT_DATABASE_POOL_MAX, 50),
+    connectionTimeoutMs: parsePositiveInt(
+      env,
+      'DATABASE_CONNECT_TIMEOUT_MS',
+      DEFAULT_DATABASE_CONNECT_TIMEOUT_MS,
+      60000
+    ),
+    idleTimeoutMs: parsePositiveInt(
+      env,
+      'DATABASE_IDLE_TIMEOUT_MS',
+      DEFAULT_DATABASE_IDLE_TIMEOUT_MS,
+      300000
+    ),
+    statementTimeoutMs: parsePositiveInt(
+      env,
+      'DATABASE_STATEMENT_TIMEOUT_MS',
+      DEFAULT_DATABASE_STATEMENT_TIMEOUT_MS,
+      120000
+    ),
   };
 }
 
@@ -530,5 +662,6 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
       72
     ),
     redis: redis!,
+    database: loadDatabaseConfig(env, { requireDatabaseUrl: false }),
   };
 }
