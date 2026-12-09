@@ -81,7 +81,10 @@ const bannerDotClass: Record<ConnectionBannerMode, string> = {
   demo: "bg-[#9b8df2]",
 };
 
-export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) {
+export function AppShell({
+  children,
+  isDemoMode = false,
+}: Readonly<{ children: React.ReactNode; isDemoMode?: boolean }>) {
   const pathname = usePathname();
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -178,10 +181,12 @@ export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) 
               aria-label="Profile"
             >
               <div className="grid size-8 place-items-center rounded-full bg-[#262b39] text-xs">
-                HS
+                {isDemoMode ? "AV" : "HS"}
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-medium">Harsh Sharma</div>
+                <div className="text-xs font-medium">
+                  {isDemoMode ? "Avani" : "Harsh Sharma"}
+                </div>
                 <div className="truncate text-[11px] text-[#858b99]">
                   Local workspace
                 </div>

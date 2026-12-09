@@ -9,7 +9,12 @@ export function resolveDashboardMode(): DashboardMode {
     throw new Error("resolveDashboardMode must only execute on the server.");
   }
   const raw = process.env.DASHBOARD_MODE?.trim().toLowerCase();
-  if (raw === "demo") {
+  if (raw === "demo" || raw === "live") {
+    return raw;
+  }
+  // A local Next.js development server should work without an API or database.
+  // Deployments remain live by default unless explicitly configured for demo.
+  if (process.env.NODE_ENV === "development") {
     return "demo";
   }
   return "live";

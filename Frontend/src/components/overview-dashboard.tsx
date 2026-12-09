@@ -26,6 +26,7 @@ import {
 import { useConnectionBanner } from "@/components/app-shell";
 import { StatusBadge } from "@/components/status";
 import type { DashboardMode } from "@/lib/dashboard-mode";
+import type { DemoBranchDashboard } from "@/lib/demo-branches";
 import type {
   OverviewApiResponse,
   OverviewFetchResult,
@@ -197,7 +198,8 @@ export function OverviewDashboardSkeleton() {
 
 export function OverviewDashboard({
   result,
-}: Readonly<{ result: OverviewFetchResult }>) {
+  branchDashboard,
+}: Readonly<{ result: OverviewFetchResult; branchDashboard?: DemoBranchDashboard | null }>) {
   const router = useRouter();
   const { setBanner } = useConnectionBanner();
 
@@ -225,6 +227,51 @@ export function OverviewDashboard({
       });
     }
   }, [result, setBanner]);
+
+  const branchPanel = branchDashboard && (
+    <section className="mt-6 overflow-hidden rounded-lg border border-[#282e3a] bg-[#151923]">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#282e3a] p-4">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold">Branches · {branchDashboard.repository}</h3>
+            <span className="rounded border border-[#4a3e1f] bg-[#2a2415] px-2 py-0.5 text-[10px] font-medium tracking-wider text-[#ddb96b]">
+              DEMONSTRATION DATA
+            </span>
+          </div>
+          <p className="mt-1 text-[10px] text-[#858b99]">
+            Snapshot provided for {branchDashboard.displayName} (@{branchDashboard.githubOwner}); these values were not freshly synchronized from GitHub.
+          </p>
+        </div>
+        <a href={`https://github.com/${branchDashboard.repository}`} target="_blank" rel="noreferrer" className="text-[11px] text-[#a99ff4] hover:text-white">
+          Open repository ↗
+        </a>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[720px] text-left text-xs">
+          <thead className="bg-[#10131a] text-[10px] uppercase tracking-wide text-[#858b99]">
+            <tr>
+              <th className="px-4 py-3 font-medium">Branch</th>
+              <th className="px-4 py-3 font-medium">Updated</th>
+              <th className="px-4 py-3 font-medium">Behind</th>
+              <th className="px-4 py-3 font-medium">Ahead</th>
+              <th className="px-4 py-3 font-medium">Pull request</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#282e3a]">
+            {branchDashboard.branches.map((branch) => (
+              <tr key={branch.name} className="hover:bg-[#1a1f2a]">
+                <td className="px-4 py-3 font-mono"><a href={branch.branchUrl} target="_blank" rel="noreferrer" className="text-[#c4bdfb] hover:text-white">{branch.name}</a></td>
+                <td className="px-4 py-3 text-[#b7bdc8]">{branch.updated}</td>
+                <td className="px-4 py-3 text-[#b7bdc8]">{branch.behind ?? "Not available"}</td>
+                <td className="px-4 py-3 text-[#b7bdc8]">{branch.ahead ?? "Not available"}</td>
+                <td className="px-4 py-3">{branch.pullRequestUrl && branch.pullRequest ? <a href={branch.pullRequestUrl} target="_blank" rel="noreferrer" className="text-[#a99ff4] hover:text-white">#{branch.pullRequest} ↗</a> : <span className="text-[#858b99]">None</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
 
   if (!result.ok) {
     return (
@@ -267,6 +314,7 @@ export function OverviewDashboard({
             </div>
           </div>
         </section>
+        {branchPanel}
       </main>
     );
   }
@@ -367,6 +415,8 @@ export function OverviewDashboard({
           );
         })}
       </section>
+
+      {branchPanel}
 
       <section className="mt-6">
         <div className="mb-3 flex items-center justify-between">
